@@ -6,6 +6,11 @@ from uuid import uuid4
 
 import pytest
 
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+)
 from extractflowia.security.authentication import (
     AuthenticationDenied,
     AuthenticationService,
@@ -68,6 +73,17 @@ class Sessions:
         pytest.fail("Authentication must not revoke existing sessions")
 
 
+class Audit:
+    def __init__(self, *, fails: bool = False) -> None:
+        self.events: list[SecurityAuditEvent] = []
+        self.fails = fails
+
+    async def append(self, event: SecurityAuditEvent) -> None:
+        if self.fails:
+            raise RuntimeError("sensitive fixture")
+        self.events.append(event)
+
+
 class RecordingPasswords(PasswordCredentials):
     def __init__(self, verification: PasswordVerification) -> None:
         self.verification = verification
@@ -94,6 +110,8 @@ def _service(
     passwords: PasswordCredentials,
     sessions: Sessions,
     dummy: PasswordHash,
+    *,
+    audit: Audit | None = None,
 ) -> AuthenticationService:
     return AuthenticationService(
         accounts,
@@ -102,6 +120,7 @@ def _service(
         SessionService(sessions, timedelta(minutes=20)),
         dummy,
         max_verifications=1,
+        audit=audit if audit is not None else Audit(),
     )
 
 
@@ -215,3 +234,54 @@ def test_cancelling_a_login_does_not_free_running_verification_capacity(
             release.set()
 
     asyncio.run(scenario())
+
+
+def test_login_audits_public_safe_decisions_and_retains_correlation(
+    account: LoginAccount, dummy: PasswordHash
+) -> None:
+    audit = Audit()
+    records = Sessions()
+    passwords = RecordingPasswords(PasswordVerification.VALID)
+    service = _service(
+        Accounts(account), Limiter(), passwords, records, dummy, audit=audit
+    )
+    correlation = uuid4()
+
+    login = asyncio.run(
+        service.sign_in(LOGIN, PASSWORD, client_id=CLIENT, correlation_id=correlation)
+    )
+    passwords.verification = PasswordVerification.INVALID
+    with pytest.raises(AuthenticationDenied):
+        asyncio.run(service.sign_in(LOGIN, PASSWORD, client_id=CLIENT))
+
+    approved, denied = audit.events
+    assert approved.id != denied.id
+    assert approved.action is denied.action is SecurityAction.AUTHENTICATE
+    assert approved.outcome is AuditOutcome.APPROVED
+    assert approved.actor == USER and approved.correlation_id == correlation
+    assert denied.outcome is AuditOutcome.DENIED and denied.actor is None
+    for event in audit.events:
+        content = repr(event)
+        assert LOGIN not in content
+        assert PASSWORD not in content
+        assert CLIENT not in content
+        assert account.password_hash.encoded not in content
+        assert login.session.token.reveal().decode() not in content
+
+
+def test_audit_failure_blocks_session_issuance(
+    account: LoginAccount, dummy: PasswordHash
+) -> None:
+    records = Sessions()
+    service = _service(
+        Accounts(account),
+        Limiter(),
+        RecordingPasswords(PasswordVerification.VALID),
+        records,
+        dummy,
+        audit=Audit(fails=True),
+    )
+    with pytest.raises(AuthenticationDenied) as error:
+        asyncio.run(service.sign_in(LOGIN, PASSWORD, client_id=CLIENT))
+    assert error.value.__context__ is None
+    assert records.records == {}

@@ -2,8 +2,11 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Protocol
+from uuid import UUID, uuid4
 
+from .audit import AuditOutcome, SecurityAction, SecurityAuditEvent, SecurityAuditStore
 from .authorization import Principal, PrincipalKind
 from .passwords import PasswordCredentials, PasswordHash, PasswordVerification
 from .sessions import IssuedSession, SessionService
@@ -51,6 +54,7 @@ class AuthenticationService:
         dummy_verifier: PasswordHash,
         *,
         max_verifications: int,
+        audit: SecurityAuditStore,
     ) -> None:
         if type(max_verifications) is not int or max_verifications < 1:
             raise ValueError(
@@ -61,48 +65,77 @@ class AuthenticationService:
         self._passwords = passwords
         self._sessions = sessions
         self._dummy_verifier = dummy_verifier
+        self._audit = audit
         self._verification_slots = asyncio.BoundedSemaphore(max_verifications)
 
     async def sign_in(
-        self, login_name: str, password: str, *, client_id: str
+        self,
+        login_name: str,
+        password: str,
+        *,
+        client_id: str,
+        correlation_id: UUID | None = None,
     ) -> AuthenticatedLogin:
-        """The caller supplies a client identity from trusted request metadata."""
+        """The caller supplies client and correlation identities from trusted request metadata."""
         try:
-            if (
-                login_name
-                and len(login_name) <= 254
-                and login_name == login_name.strip()
-                and client_id
-                and len(client_id) <= 254
-                and client_id == client_id.strip()
-                and await self._limiter.take_attempt(login_name, client_id) is True
-            ):
-                account = await self._accounts.find(login_name)
-                if account is not None and (
-                    not account.active or account.login_name != login_name
-                ):
-                    account = None
-                stored = (
-                    account.password_hash
-                    if account is not None
-                    else self._dummy_verifier
-                )
-                verification = await self._verify(password, stored)
-                if account is not None and verification in (
-                    PasswordVerification.VALID,
-                    PasswordVerification.VALID_REHASH_REQUIRED,
-                ):
-                    session = await self._sessions.issue_for_authenticated_user(
-                        account.principal
-                    )
-                    return AuthenticatedLogin(
-                        session,
-                        verification is PasswordVerification.VALID_REHASH_REQUIRED,
-                    )
+            decision = await self._authenticate(login_name, password, client_id)
         except Exception:
-            # Authentication presents a single failure response even when a store is unavailable.
+            # Return a single public failure response for bad credentials or store failures.
+            decision = None
+
+        try:
+            actor = decision[0].principal if decision is not None else None
+            await self._audit.append(
+                SecurityAuditEvent(
+                    uuid4(),
+                    datetime.now(UTC),
+                    SecurityAction.AUTHENTICATE,
+                    AuditOutcome.APPROVED
+                    if decision is not None
+                    else AuditOutcome.DENIED,
+                    correlation_id if correlation_id is not None else uuid4(),
+                    actor,
+                )
+            )
+            if decision is not None:
+                account, verification = decision
+                session = await self._sessions.issue_for_authenticated_user(
+                    account.principal
+                )
+                return AuthenticatedLogin(
+                    session, verification is PasswordVerification.VALID_REHASH_REQUIRED
+                )
+        except Exception:
+            # Mandatory audit persistence precedes session issuance.
             pass
         raise AuthenticationDenied("Sign-in denied")
+
+    async def _authenticate(
+        self, login_name: str, password: str, client_id: str
+    ) -> tuple[LoginAccount, PasswordVerification] | None:
+        if not (
+            login_name
+            and len(login_name) <= 254
+            and login_name == login_name.strip()
+            and client_id
+            and len(client_id) <= 254
+            and client_id == client_id.strip()
+            and await self._limiter.take_attempt(login_name, client_id) is True
+        ):
+            return None
+        account = await self._accounts.find(login_name)
+        if account is not None and (
+            not account.active or account.login_name != login_name
+        ):
+            account = None
+        stored = account.password_hash if account is not None else self._dummy_verifier
+        verification = await self._verify(password, stored)
+        if account is not None and verification in (
+            PasswordVerification.VALID,
+            PasswordVerification.VALID_REHASH_REQUIRED,
+        ):
+            return account, verification
+        return None
 
     async def _verify(
         self, password: str, stored: PasswordHash

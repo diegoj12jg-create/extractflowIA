@@ -1,0 +1,39 @@
+"""Structured events for authoritative security audit records."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+from extractflowia.domain.temporal import timestamp_utc
+
+from .authorization import Principal
+
+
+class SecurityAction(StrEnum):
+    AUTHENTICATE = "authenticate"
+
+
+class AuditOutcome(StrEnum):
+    APPROVED = "approved"
+    DENIED = "denied"
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityAuditEvent:
+    id: UUID
+    occurred_at: datetime
+    action: SecurityAction
+    outcome: AuditOutcome
+    correlation_id: UUID
+    actor: Principal | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "occurred_at", timestamp_utc(self.occurred_at))
+
+
+class SecurityAuditStore(Protocol):
+    async def append(self, event: SecurityAuditEvent) -> None:
+        """Persist the event durably or raise if persistence cannot be confirmed."""
+        ...
