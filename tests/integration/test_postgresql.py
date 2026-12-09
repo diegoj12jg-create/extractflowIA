@@ -1,7 +1,10 @@
 """Opt-in round trip against a dedicated loopback PostgreSQL test database."""
 
 import asyncio
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from os import getenv
 from pathlib import Path
 from uuid import uuid4
@@ -9,15 +12,27 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
+from extractflowia.adapters.postgresql.schema import security_audit_events
+from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
-from extractflowia.ports.persistence import PersistenceConstraintViolation
+from extractflowia.ports.persistence import (
+    PersistenceConstraintViolation,
+    PersistenceUnavailable,
+)
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+)
+from extractflowia.security.authorization import Principal, PrincipalKind
+from extractflowia.security.sessions import InvalidSession, SessionService
 
 _ROOT = Path(__file__).resolve().parents[2]
 _TEST_URL = "EXTRACTFLOWIA_TEST_POSTGRES_URL"
@@ -62,7 +77,92 @@ def test_integration_url_rejects_non_local_or_non_test_targets(url: str) -> None
         _local_test_url(url)
 
 
-def test_live_project_and_entity_transactions() -> None:
+async def _project_roundtrip(connection: AsyncConnection) -> None:
+    persistence = PostgreSQLProjectPersistence(connection)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Fixture project", now, now)
+    entity = Entity(
+        EntityId(uuid4()),
+        project.id,
+        "Fixture entity",
+        "region",
+        now,
+        now,
+        ("Alias",),
+        (ExternalIdentifier("example registry", "id-1"),),
+    )
+    async with persistence.transaction() as work:
+        await work.projects.add(project)
+        await work.entities.add(entity)
+    async with persistence.transaction() as work:
+        assert await work.projects.get(project.id) == project
+        assert await work.entities.get(project.id, entity.id) == entity
+        assert await work.entities.get(ProjectId(uuid4()), entity.id) is None
+
+    uncommitted = Project(ProjectId(uuid4()), "Rolled back", now, now)
+    orphan = Entity(EntityId(uuid4()), ProjectId(uuid4()), "Orphan", "region", now, now)
+    with pytest.raises(PersistenceConstraintViolation):
+        async with persistence.transaction() as work:
+            await work.projects.add(uncommitted)
+            await work.entities.add(orphan)
+    async with persistence.transaction() as work:
+        assert await work.projects.get(uncommitted.id) is None
+        assert await work.entities.get(project.id, entity.id) == entity
+
+
+async def _security_roundtrip(connection: AsyncConnection) -> None:
+    store = PostgreSQLSecurityStore(connection)
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    session_service = SessionService(store, timedelta(minutes=10), clock=lambda: now)
+    issued = await session_service.issue_for_authenticated_user(actor)
+    token = issued.token.reveal()
+    digest = sha256(token).digest()
+    saved = await store.find(digest)
+    assert saved is not None and saved.id == issued.id
+    assert saved.token_digest == digest and await store.find(token) is None
+    assert await session_service.authenticate(token) == actor
+    with pytest.raises(PersistenceUnavailable, match="security operation"):
+        await store.create(replace(saved, id=uuid4()))
+
+    await session_service.logout(token)
+    revoked = now
+    now += timedelta(seconds=1)
+    await session_service.logout(token)
+    saved = await store.find(digest)
+    assert saved is not None and saved.revoked_at == revoked
+    with pytest.raises(InvalidSession):
+        await session_service.authenticate(token)
+
+    correlation = uuid4()
+    approved = SecurityAuditEvent(
+        uuid4(),
+        now,
+        SecurityAction.AUTHENTICATE,
+        AuditOutcome.APPROVED,
+        correlation,
+        actor,
+    )
+    denied = replace(approved, id=uuid4(), outcome=AuditOutcome.DENIED, actor=None)
+    await store.append(approved)
+    await store.append(denied)
+    records = await connection.execute(
+        select(security_audit_events).where(
+            security_audit_events.c.correlation_id == correlation
+        )
+    )
+    assert {row.outcome: (row.actor_id, row.actor_kind) for row in records} == {
+        "approved": (actor.id, "user"),
+        "denied": (None, None),
+    }
+
+
+@pytest.mark.parametrize(
+    "case", [_project_roundtrip, _security_roundtrip], ids=["projects", "security"]
+)
+def test_live_postgresql_transactions(
+    case: Callable[[AsyncConnection], Awaitable[None]],
+) -> None:
     raw = getenv(_TEST_URL)
     if not raw:
         pytest.skip(f"Set {_TEST_URL} to a dedicated local PostgreSQL test database")
@@ -94,40 +194,7 @@ def test_live_project_and_entity_transactions() -> None:
                 )
                 await connection.run_sync(_upgrade)
 
-                persistence = PostgreSQLProjectPersistence(connection)
-                now = datetime(2026, 1, 1, tzinfo=UTC)
-                project = Project(ProjectId(uuid4()), "Fixture project", now, now)
-                entity = Entity(
-                    EntityId(uuid4()),
-                    project.id,
-                    "Fixture entity",
-                    "region",
-                    now,
-                    now,
-                    ("Alias",),
-                    (ExternalIdentifier("example registry", "id-1"),),
-                )
-                async with persistence.transaction() as work:
-                    await work.projects.add(project)
-                    await work.entities.add(entity)
-                async with persistence.transaction() as work:
-                    assert await work.projects.get(project.id) == project
-                    assert await work.entities.get(project.id, entity.id) == entity
-                    assert (
-                        await work.entities.get(ProjectId(uuid4()), entity.id) is None
-                    )
-
-                uncommitted = Project(ProjectId(uuid4()), "Rolled back", now, now)
-                orphan = Entity(
-                    EntityId(uuid4()), ProjectId(uuid4()), "Orphan", "region", now, now
-                )
-                with pytest.raises(PersistenceConstraintViolation):
-                    async with persistence.transaction() as work:
-                        await work.projects.add(uncommitted)
-                        await work.entities.add(orphan)
-                async with persistence.transaction() as work:
-                    assert await work.projects.get(uncommitted.id) is None
-                    assert await work.entities.get(project.id, entity.id) == entity
+                await case(connection)
                 await isolation.rollback()
         finally:
             await engine.dispose()
