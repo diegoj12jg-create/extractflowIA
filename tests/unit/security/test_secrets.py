@@ -11,6 +11,7 @@ from extractflowia.security.credentials import (
     CredentialId,
     CredentialMetadata,
     CredentialReference,
+    CredentialStatus,
     SecretAccess,
     SecretLocator,
 )
@@ -90,6 +91,8 @@ def test_resolves_only_the_authorized_version_without_caching() -> None:
         (replace(METADATA, reference=replace(REFERENCE, version=3)), ACCESS),
         (replace(METADATA, revoked_at=datetime(2025, 1, 1, tzinfo=UTC)), ACCESS),
         (replace(METADATA, expires_at=datetime(2025, 1, 1, tzinfo=UTC)), ACCESS),
+        (replace(METADATA, status=CredentialStatus.STAGED), ACCESS),
+        (replace(METADATA, status=CredentialStatus.DISABLED), ACCESS),
         (METADATA, replace(ACCESS, service_id="service-2")),
         (METADATA, replace(ACCESS, category=CredentialCategory.DATABASE)),
     ],

@@ -121,9 +121,5 @@ class SecretManager:
             credential.reference == reference
             and credential.category is access.category
             and credential.service_id == access.service_id
-            and credential.revoked_at is None
-            and (
-                credential.expires_at is None
-                or credential.expires_at > datetime.now(UTC)
-            )
+            and credential.allows_new_use_at(datetime.now(UTC))
         )
