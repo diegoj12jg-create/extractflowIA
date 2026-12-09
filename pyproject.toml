@@ -1,0 +1,29 @@
+[build-system]
+requires = ["uv_build>=0.11.24,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "extractflowia"
+version = "0.1.0.dev0"
+description = "A domain-independent framework for AI-assisted information extraction."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=1.11,<2",
+    "ruff>=0.11,<1",
+    { include-group = "test" },
+]
+test = ["pytest>=8.3,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+files = ["src", "tests"]
+strict = true

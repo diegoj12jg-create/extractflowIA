@@ -1,0 +1,63 @@
+# macOS and editors
+.DS_Store
+.AppleDouble
+.idea/
+.vscode/
+*.swp
+
+# Python environments, builds and checks
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# Frontend dependencies and generated output
+node_modules/
+.vite/
+coverage/
+playwright-report/
+test-results/
+
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+/config/local/
+/secrets/
+
+# Local operational data and temporary output
+/data/
+/artifacts/
+/backups/
+/logs/
+/tmp/
+/.planning-tmp/
+*.log
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+
+# Project-local dependency cache
+.uv-cache/
+
+# Local architecture source and internal project records
+/AGENTS.md
+/docs/AI Pipeline — Definitive Software Architecture v1.0.pdf
+/docs/architecture/
+/docs/planning/
