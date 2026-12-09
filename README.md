@@ -27,3 +27,12 @@ Inspect the initial PostgreSQL migration as SQL without connecting to a database
 ```sh
 uv run --locked alembic upgrade head --sql
 ```
+
+For the live integration check, provide `EXTRACTFLOWIA_TEST_POSTGRES_URL` in your
+shell with a `postgresql+psycopg` connection to the dedicated `extractflowia_test`
+database on `127.0.0.1` or `::1`. The test applies migrations inside an isolated
+transaction and rolls back its schema and records.
+
+```sh
+uv run --locked pytest -q tests/integration/test_postgresql.py
+```

@@ -7,7 +7,12 @@ from uuid import UUID
 
 from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
@@ -21,10 +26,12 @@ from .schema import entities, projects
 
 
 class PostgreSQLProjectPersistence:
-    def __init__(self, engine: AsyncEngine) -> None:
-        if engine.dialect.name != "postgresql":
+    def __init__(self, bind: AsyncEngine | AsyncConnection) -> None:
+        if bind.dialect.name != "postgresql":
             raise ValueError("The operational persistence adapter requires PostgreSQL")
-        self._sessions = async_sessionmaker(engine, close_resets_only=False)
+        self._sessions = async_sessionmaker(
+            bind, close_resets_only=False, join_transaction_mode="create_savepoint"
+        )
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[ProjectUnitOfWork]:
