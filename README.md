@@ -12,11 +12,18 @@ Use Python 3.12 and uv. From the repository root, synchronize the environment an
 
 ```sh
 uv sync --locked
-uv run --locked ruff format --check src tests
-uv run --locked ruff check src tests
+uv run --locked ruff format --check src tests migrations
+uv run --locked ruff check src tests migrations
 uv run --locked mypy
 uv run --locked pytest
 uv build
 ```
 
 The initial smoke test checks that the installed package can be imported and that its distribution metadata matches the package name. The build produces a source distribution and wheel under `dist/`. These checks require neither credentials nor external AI calls.
+
+
+Inspect the initial PostgreSQL migration as SQL without connecting to a database.
+
+```sh
+uv run --locked alembic upgrade head --sql
+```

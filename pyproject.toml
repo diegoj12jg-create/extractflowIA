@@ -9,10 +9,12 @@ description = "A domain-independent framework for AI-assisted information extrac
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic>=1.20.1",
     "argon2-cffi>=25.1.0",
     "cryptography>=51.0.1",
     "httpx>=0.29.0",
     "pyyaml>=6.0.4",
+    "sqlalchemy[asyncio]>=2.0.22,<3",
 ]
 
 [dependency-groups]
@@ -31,5 +33,5 @@ testpaths = ["tests"]
 select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.mypy]
-files = ["src", "tests"]
+files = ["src", "tests", "migrations"]
 strict = true
