@@ -4,12 +4,9 @@ import json
 from decimal import Decimal, InvalidOperation
 from typing import BinaryIO, Never, cast
 
-type JsonInput = (
-    str | int | Decimal | bool | None | list[JsonInput] | dict[str, JsonInput]
-)
+from .config_input import MAX_NESTING, ConfigInput, read_utf8
 
-_READ_CHUNK = 64 * 1024
-_MAX_NESTING = 64
+type JsonInput = ConfigInput
 
 
 class InvalidJsonInput(ValueError):
@@ -17,29 +14,12 @@ class InvalidJsonInput(ValueError):
 
 
 def read_json_object(
-    stream: BinaryIO, *, max_bytes: int, max_depth: int = _MAX_NESTING
+    stream: BinaryIO, *, max_bytes: int, max_depth: int = MAX_NESTING
 ) -> dict[str, JsonInput]:
     """Read a UTF-8 JSON object. Application-specific schema checks follow parsing."""
-    if type(max_bytes) is not int or max_bytes < 1:
-        raise ValueError("The byte limit must be a positive integer")
-    if type(max_depth) is not int or not 1 <= max_depth <= _MAX_NESTING:
-        raise ValueError(f"The nesting limit must be between 1 and {_MAX_NESTING}")
-
-    raw = bytearray()
-    while len(raw) <= max_bytes:
-        chunk = stream.read(min(_READ_CHUNK, max_bytes + 1 - len(raw)))
-        if not chunk:
-            break
-        raw.extend(chunk)
-    if len(raw) > max_bytes:
-        raise InvalidJsonInput("JSON input exceeds the byte limit")
-
-    try:
-        content = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        content = None
-    if content is None:
-        raise InvalidJsonInput("JSON input must use UTF-8")
+    if type(max_depth) is not int or not 1 <= max_depth <= MAX_NESTING:
+        raise ValueError(f"The nesting limit must be between 1 and {MAX_NESTING}")
+    content = read_utf8(stream, max_bytes, "JSON", InvalidJsonInput)
 
     _check_depth(content, max_depth)
     try:
