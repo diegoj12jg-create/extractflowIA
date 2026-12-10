@@ -271,3 +271,33 @@ Index(
     variable_results.c.variable_version,
     variable_results.c.id,
 )
+
+
+credential_versions = Table(
+    "credential_versions",
+    metadata,
+    Column("credential_id", Uuid, primary_key=True),
+    Column("version", BigInteger, primary_key=True),
+    Column("category", Text, nullable=False),
+    Column("service_id", Text, nullable=False),
+    Column("provider", Text, nullable=False),
+    Column("locator_key", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("registered_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True)),
+    Column("validated_at", DateTime(timezone=True)),
+    Column("revoked_at", DateTime(timezone=True)),
+    CheckConstraint("version > 0", name="ck_credential_versions_positive"),
+    CheckConstraint(
+        "status IN ('staged', 'active', 'disabled')",
+        name="ck_credential_versions_status",
+    ),
+    CheckConstraint(
+        "status <> 'active' OR validated_at IS NOT NULL",
+        name="ck_credential_versions_active_validated",
+    ),
+    CheckConstraint(
+        "revoked_at IS NULL OR status = 'disabled'",
+        name="ck_credential_versions_revoked_disabled",
+    ),
+)

@@ -13,6 +13,10 @@ from .authorization import Principal
 
 class SecurityAction(StrEnum):
     AUTHENTICATE = "authenticate"
+    REGISTER_CREDENTIAL = "register_credential"
+    VALIDATE_CREDENTIAL = "validate_credential"
+    ACTIVATE_CREDENTIAL = "activate_credential"
+    REVOKE_CREDENTIAL = "revoke_credential"
     ENABLE_ACCOUNT = "enable_account"
     DISABLE_ACCOUNT = "disable_account"
     GRANT_ROLE = "grant_role"

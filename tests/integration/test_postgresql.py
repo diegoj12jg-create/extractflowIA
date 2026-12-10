@@ -20,7 +20,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import func, inspect, select, text, update
-from sqlalchemy.engine import URL, Connection, make_url
+from sqlalchemy.engine import URL, Connection, ScalarResult, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
@@ -39,6 +39,9 @@ from extractflowia.adapters.postgresql.connection import (
     PostgreSQLTransport,
     check_postgresql_health,
     create_postgresql_engine,
+)
+from extractflowia.adapters.postgresql.credentials import (
+    PostgreSQLCredentialMetadataStore,
 )
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
@@ -158,6 +161,7 @@ from extractflowia.security.credentials import (
     CredentialId,
     CredentialMetadata,
     CredentialReference,
+    CredentialStatus,
     SecretAccess,
     SecretLocator,
 )
@@ -771,6 +775,89 @@ def test_live_postgresql_isolates_concurrent_project_writes() -> None:
                 await cleanup.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
 
     _run_live_engine(scenario)
+
+
+def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        store = await PostgreSQLCredentialMetadataStore.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        now = datetime.now(UTC)
+        staged = CredentialMetadata(
+            CredentialReference(CredentialId(uuid4()), 1),
+            CredentialCategory.DATABASE,
+            "fixture-profile",
+            SecretLocator(ENVIRONMENT_PROVIDER, "fixture-reference"),
+            status=CredentialStatus.STAGED,
+            registered_at=now,
+        )
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        correlation = uuid4()
+        await store.stage(staged, actor=actor, correlation_id=correlation)
+        assert await store.get(staged.reference) == staged
+        with pytest.raises(PersistenceConstraintViolation):
+            await store.stage(staged, actor=actor, correlation_id=correlation)
+        with pytest.raises(ValueError, match="validated"):
+            await store.activate(staged, now, actor=actor, correlation_id=correlation)
+
+        register_event = await connection.scalar(
+            select(security_audit_events.c.id).where(
+                security_audit_events.c.correlation_id == correlation
+            )
+        )
+        assert register_event is not None
+        with patch(
+            "extractflowia.adapters.postgresql.credentials.uuid4",
+            return_value=register_event,
+        ):
+            with pytest.raises(PersistenceUnavailable):
+                await store.record_validation(
+                    staged, now, actor=actor, correlation_id=correlation
+                )
+        assert await store.get(staged.reference) == staged
+
+        assert await store.record_validation(
+            staged, now, actor=actor, correlation_id=correlation
+        )
+        validated = staged.record_validation(now)
+        assert await store.activate(
+            validated, now, actor=actor, correlation_id=correlation
+        )
+        active = validated.activate(now)
+        assert await store.get(staged.reference) == active
+        replacement = active.stage_replacement(
+            SecretLocator(ENVIRONMENT_PROVIDER, "replacement"), now
+        )
+        await store.stage(replacement, actor=actor, correlation_id=correlation)
+        assert await store.revoke(
+            replacement, now, actor=actor, correlation_id=correlation
+        )
+        assert not await store.record_validation(
+            replacement, now, actor=actor, correlation_id=correlation
+        )
+        assert await store.get(replacement.reference) == replacement.revoke(now)
+        assert await store.get(staged.reference) == active
+
+        actions: ScalarResult[str] = await connection.scalars(
+            select(security_audit_events.c.action).where(
+                security_audit_events.c.correlation_id == correlation,
+                security_audit_events.c.resource_id == staged.reference.id,
+                security_audit_events.c.actor_id == actor.id,
+            )
+        )
+        assert sorted(actions) == sorted(
+            [
+                SecurityAction.REGISTER_CREDENTIAL,
+                SecurityAction.VALIDATE_CREDENTIAL,
+                SecurityAction.ACTIVATE_CREDENTIAL,
+                SecurityAction.REGISTER_CREDENTIAL,
+                SecurityAction.REVOKE_CREDENTIAL,
+            ]
+        )
+
+    _run_live_case(scenario)
 
 
 def test_live_postgresql_artifact_registration(tmp_path: Path) -> None:

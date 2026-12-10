@@ -1,0 +1,279 @@
+"""Persist credential references and audit changes at the same transaction boundary."""
+
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
+from sqlalchemy.sql.dml import Insert
+
+from extractflowia.ports.persistence import (
+    PersistenceConstraintViolation,
+    PersistenceUnavailable,
+)
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+)
+from extractflowia.security.authorization import Principal
+from extractflowia.security.credentials import (
+    CredentialCategory,
+    CredentialMetadata,
+    CredentialReference,
+    CredentialStatus,
+    SecretLocator,
+)
+
+from .readiness import (
+    PostgreSQLReadinessRequirement,
+    RequiredTableAccess,
+    TablePrivilege,
+    check_postgresql_bind_readiness,
+)
+from .schema import credential_versions, security_audit_events
+from .security import security_audit_insert
+
+
+class PostgreSQLCredentialMetadataStore:
+    def __init__(self, bind: AsyncEngine | AsyncConnection) -> None:
+        if bind.dialect.name != "postgresql":
+            raise ValueError("Credential metadata storage requires PostgreSQL")
+        self._sessions = async_sessionmaker(
+            bind, close_resets_only=False, join_transaction_mode="create_savepoint"
+        )
+
+    @classmethod
+    async def open(
+        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+    ) -> "PostgreSQLCredentialMetadataStore":
+        store = cls(bind)
+        await check_postgresql_bind_readiness(
+            bind,
+            PostgreSQLReadinessRequirement(
+                schema,
+                revision,
+                (
+                    RequiredTableAccess(
+                        credential_versions.name,
+                        frozenset(
+                            {
+                                TablePrivilege.SELECT,
+                                TablePrivilege.INSERT,
+                                TablePrivilege.UPDATE,
+                            }
+                        ),
+                    ),
+                    RequiredTableAccess(
+                        security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                    ),
+                ),
+            ),
+        )
+        return store
+
+    async def get(self, reference: CredentialReference) -> CredentialMetadata | None:
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    select(credential_versions).where(
+                        credential_versions.c.credential_id == reference.id,
+                        credential_versions.c.version == reference.version,
+                    )
+                )
+                row = result.mappings().one_or_none()
+                if row is None:
+                    return None
+                return CredentialMetadata(
+                    reference,
+                    CredentialCategory(row["category"]),
+                    row["service_id"],
+                    SecretLocator(row["provider"], row["locator_key"]),
+                    expires_at=row["expires_at"],
+                    revoked_at=row["revoked_at"],
+                    status=CredentialStatus(row["status"]),
+                    registered_at=row["registered_at"],
+                    validated_at=row["validated_at"],
+                )
+        except (SQLAlchemyError, ValueError, TypeError):
+            raise PersistenceUnavailable(
+                "Credential metadata could not be read"
+            ) from None
+
+    async def stage(
+        self, credential: CredentialMetadata, *, actor: Principal, correlation_id: UUID
+    ) -> None:
+        registered_at = credential.registered_at
+        if (
+            credential.status is not CredentialStatus.STAGED
+            or registered_at is None
+            or credential.validated_at is not None
+            or credential.revoked_at is not None
+            or (
+                credential.expires_at is not None
+                and credential.expires_at <= registered_at
+            )
+        ):
+            raise ValueError(
+                "Credential registration requires an unvalidated staged version"
+            )
+        try:
+            async with self._sessions.begin() as session:
+                await session.execute(
+                    insert(credential_versions).values(
+                        credential_id=credential.reference.id,
+                        version=credential.reference.version,
+                        category=credential.category.value,
+                        service_id=credential.service_id,
+                        provider=credential.locator.provider,
+                        locator_key=credential.locator.key,
+                        status=credential.status.value,
+                        registered_at=registered_at,
+                        expires_at=credential.expires_at,
+                    )
+                )
+                await session.execute(
+                    _audit(
+                        credential.reference,
+                        SecurityAction.REGISTER_CREDENTIAL,
+                        actor,
+                        correlation_id,
+                        registered_at,
+                    )
+                )
+        except IntegrityError:
+            raise PersistenceConstraintViolation(
+                "Credential registration was rejected"
+            ) from None
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Credential registration could not complete"
+            ) from None
+
+    async def record_validation(
+        self,
+        expected: CredentialMetadata,
+        validated_at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        return await self._transition(
+            expected,
+            expected.record_validation(validated_at),
+            SecurityAction.VALIDATE_CREDENTIAL,
+            actor,
+            correlation_id,
+            validated_at,
+        )
+
+    async def activate(
+        self,
+        expected: CredentialMetadata,
+        at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        return await self._transition(
+            expected,
+            expected.activate(at),
+            SecurityAction.ACTIVATE_CREDENTIAL,
+            actor,
+            correlation_id,
+            at,
+        )
+
+    async def revoke(
+        self,
+        expected: CredentialMetadata,
+        at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        replacement = expected.revoke(at)
+        if replacement is expected:
+            return False
+        return await self._transition(
+            expected,
+            replacement,
+            SecurityAction.REVOKE_CREDENTIAL,
+            actor,
+            correlation_id,
+            at,
+        )
+
+    async def _transition(
+        self,
+        expected: CredentialMetadata,
+        replacement: CredentialMetadata,
+        action: SecurityAction,
+        actor: Principal,
+        correlation_id: UUID,
+        at: datetime,
+    ) -> bool:
+        columns = credential_versions.c
+        query = update(credential_versions).where(
+            columns.credential_id == expected.reference.id,
+            columns.version == expected.reference.version,
+            columns.category == expected.category.value,
+            columns.service_id == expected.service_id,
+            columns.provider == expected.locator.provider,
+            columns.locator_key == expected.locator.key,
+            columns.status == expected.status.value,
+            columns.registered_at.is_not_distinct_from(expected.registered_at),
+            columns.validated_at.is_not_distinct_from(expected.validated_at),
+            columns.expires_at.is_not_distinct_from(expected.expires_at),
+            columns.revoked_at.is_not_distinct_from(expected.revoked_at),
+        )
+        if action in {
+            SecurityAction.VALIDATE_CREDENTIAL,
+            SecurityAction.ACTIVATE_CREDENTIAL,
+        }:
+            query = query.where(
+                or_(
+                    columns.expires_at.is_(None),
+                    columns.expires_at > func.statement_timestamp(),
+                )
+            )
+        try:
+            async with self._sessions.begin() as session:
+                changed = await session.scalar(
+                    query.values(
+                        status=replacement.status.value,
+                        validated_at=replacement.validated_at,
+                        revoked_at=replacement.revoked_at,
+                    ).returning(columns.credential_id)
+                )
+                if changed is None:
+                    return False
+                await session.execute(
+                    _audit(expected.reference, action, actor, correlation_id, at)
+                )
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Credential transition could not complete"
+            ) from None
+
+
+def _audit(
+    reference: CredentialReference,
+    action: SecurityAction,
+    actor: Principal,
+    correlation_id: UUID,
+    at: datetime,
+) -> Insert:
+    return security_audit_insert(
+        SecurityAuditEvent(
+            uuid4(),
+            at,
+            action,
+            AuditOutcome.APPROVED,
+            correlation_id,
+            actor,
+            reference.id,
+        )
+    )
