@@ -32,7 +32,13 @@ from extractflowia.security.authorization import (
     ScopeKind,
 )
 
-from .schema import role_grants
+from .readiness import (
+    PostgreSQLReadinessRequirement,
+    RequiredTableAccess,
+    TablePrivilege,
+    check_postgresql_bind_readiness,
+)
+from .schema import role_grants, security_audit_events
 from .security import security_audit_insert
 
 
@@ -45,6 +51,38 @@ class PostgreSQLRoleGrantStore:
         self._sessions = async_sessionmaker(
             bind, close_resets_only=False, join_transaction_mode="create_savepoint"
         )
+
+    @classmethod
+    async def open(
+        cls,
+        bind: AsyncEngine | AsyncConnection,
+        *,
+        schema: str,
+        revision: str,
+    ) -> "PostgreSQLRoleGrantStore":
+        """Verify the PostgreSQL workload before exposing the store."""
+        store = cls(bind)
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            revision,
+            (
+                RequiredTableAccess(
+                    role_grants.name,
+                    frozenset(
+                        {
+                            TablePrivilege.SELECT,
+                            TablePrivilege.INSERT,
+                            TablePrivilege.UPDATE,
+                        }
+                    ),
+                ),
+                RequiredTableAccess(
+                    security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                ),
+            ),
+        )
+        await check_postgresql_bind_readiness(bind, requirement)
+        return store
 
     async def for_principal(self, principal: Principal) -> tuple[RoleGrant, ...]:
         async with self._transaction() as database:

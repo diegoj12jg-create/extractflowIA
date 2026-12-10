@@ -19,6 +19,12 @@ from extractflowia.security.audit import SecurityAuditEvent
 from extractflowia.security.authorization import Principal, PrincipalKind
 from extractflowia.security.sessions import SessionRecord
 
+from .readiness import (
+    PostgreSQLReadinessRequirement,
+    RequiredTableAccess,
+    TablePrivilege,
+    check_postgresql_bind_readiness,
+)
 from .schema import login_accounts, security_audit_events, sessions
 
 
@@ -31,6 +37,42 @@ class PostgreSQLSecurityStore:
         self._sessions = async_sessionmaker(
             bind, close_resets_only=False, join_transaction_mode="create_savepoint"
         )
+
+    @classmethod
+    async def open(
+        cls,
+        bind: AsyncEngine | AsyncConnection,
+        *,
+        schema: str,
+        revision: str,
+    ) -> "PostgreSQLSecurityStore":
+        """Verify the PostgreSQL workload before exposing the store."""
+        store = cls(bind)
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            revision,
+            (
+                RequiredTableAccess(
+                    login_accounts.name,
+                    frozenset({TablePrivilege.SELECT, TablePrivilege.UPDATE}),
+                ),
+                RequiredTableAccess(
+                    sessions.name,
+                    frozenset(
+                        {
+                            TablePrivilege.SELECT,
+                            TablePrivilege.INSERT,
+                            TablePrivilege.UPDATE,
+                        }
+                    ),
+                ),
+                RequiredTableAccess(
+                    security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                ),
+            ),
+        )
+        await check_postgresql_bind_readiness(bind, requirement)
+        return store
 
     async def create(self, session: SessionRecord) -> None:
         async with self._transaction() as database:

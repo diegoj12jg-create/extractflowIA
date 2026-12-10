@@ -41,7 +41,13 @@ from extractflowia.security.authorization import Principal, PrincipalKind
 from extractflowia.security.passwords import PasswordHash
 from extractflowia.security.secrets import SecretValue
 
-from .schema import login_accounts, login_attempts, sessions
+from .readiness import (
+    PostgreSQLReadinessRequirement,
+    RequiredTableAccess,
+    TablePrivilege,
+    check_postgresql_bind_readiness,
+)
+from .schema import login_accounts, login_attempts, security_audit_events, sessions
 from .security import security_audit_insert
 
 
@@ -79,6 +85,55 @@ class PostgreSQLLoginStore:
         self._sessions = async_sessionmaker(
             bind, close_resets_only=False, join_transaction_mode="create_savepoint"
         )
+
+    @classmethod
+    async def open(
+        cls,
+        bind: AsyncEngine | AsyncConnection,
+        limits: LoginAttemptLimits,
+        counter_key: SecretValue,
+        *,
+        schema: str,
+        revision: str,
+    ) -> "PostgreSQLLoginStore":
+        """Verify the PostgreSQL workload before exposing the store."""
+        store = cls(bind, limits, counter_key)
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            revision,
+            (
+                RequiredTableAccess(
+                    login_accounts.name,
+                    frozenset(
+                        {
+                            TablePrivilege.SELECT,
+                            TablePrivilege.INSERT,
+                            TablePrivilege.UPDATE,
+                        }
+                    ),
+                ),
+                RequiredTableAccess(
+                    login_attempts.name,
+                    frozenset(
+                        {
+                            TablePrivilege.SELECT,
+                            TablePrivilege.INSERT,
+                            TablePrivilege.UPDATE,
+                            TablePrivilege.DELETE,
+                        }
+                    ),
+                ),
+                RequiredTableAccess(
+                    sessions.name,
+                    frozenset({TablePrivilege.SELECT, TablePrivilege.UPDATE}),
+                ),
+                RequiredTableAccess(
+                    security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                ),
+            ),
+        )
+        await check_postgresql_bind_readiness(bind, requirement)
+        return store
 
     async def create(self, account: LoginAccount) -> None:
         async with self._transaction() as database:

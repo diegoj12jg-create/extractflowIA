@@ -338,12 +338,17 @@ async def _login_roundtrip(connection: AsyncConnection) -> None:
 
 
 async def _account_maintenance(connection: AsyncConnection) -> None:
-    accounts = PostgreSQLLoginStore(
+    schema = await connection.scalar(text("SELECT current_schema()"))
+    assert isinstance(schema, str)
+    head = _migration_head()
+    accounts = await PostgreSQLLoginStore.open(
         connection,
         LoginAttemptLimits(2, 2, timedelta(minutes=5)),
         SecretValue(bytes(range(32))),
+        schema=schema,
+        revision=head,
     )
-    store = PostgreSQLSecurityStore(connection)
+    store = await PostgreSQLSecurityStore.open(connection, schema=schema, revision=head)
     sessions = SessionService(store, timedelta(minutes=10))
     user = Principal(uuid4(), PrincipalKind.USER)
     administrator = Principal(uuid4(), PrincipalKind.USER)
@@ -439,7 +444,11 @@ async def _account_maintenance(connection: AsyncConnection) -> None:
 
 
 async def _role_roundtrip(connection: AsyncConnection) -> None:
-    store = PostgreSQLRoleGrantStore(connection)
+    schema = await connection.scalar(text("SELECT current_schema()"))
+    assert isinstance(schema, str)
+    store = await PostgreSQLRoleGrantStore.open(
+        connection, schema=schema, revision=_migration_head()
+    )
     now = datetime(2026, 1, 1, tzinfo=UTC)
     project = Project(ProjectId(uuid4()), "Fixture role project", now, now)
     async with PostgreSQLProjectPersistence(connection).transaction() as work:
@@ -1224,6 +1233,19 @@ def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> Non
                 connection, schema=schema, revision=head
             )
         assert failure.value.issue is ReadinessIssue.PRIVILEGE_MISSING
+
+        for open_store in (
+            PostgreSQLSecurityStore.open,
+            PostgreSQLRoleGrantStore.open,
+            partial(
+                PostgreSQLLoginStore.open,
+                limits=LoginAttemptLimits(2, 2, timedelta(minutes=5)),
+                counter_key=SecretValue(bytes(range(32))),
+            ),
+        ):
+            with pytest.raises(PostgreSQLNotReady) as failure:
+                await open_store(connection, schema=schema, revision=head)
+            assert failure.value.issue is ReadinessIssue.PRIVILEGE_MISSING
 
     _run_live_case(scenario)
 
