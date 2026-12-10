@@ -374,3 +374,20 @@ credential_versions = Table(
         name="ck_credential_versions_revoked_disabled",
     ),
 )
+
+
+extraction_schema_snapshots = Table(
+    "extraction_schema_snapshots",
+    metadata,
+    Column("project_id", Uuid, ForeignKey("projects.id"), primary_key=True),
+    Column("integrity_id", Text, primary_key=True),
+    Column("payload", LargeBinary, nullable=False),
+    CheckConstraint(
+        "octet_length(payload) BETWEEN 1 AND 4194304",
+        name="ck_schema_snapshot_payload_size",
+    ),
+    CheckConstraint(
+        "integrity_id = pg_catalog.encode(pg_catalog.sha256(payload), 'hex')",
+        name="ck_schema_snapshot_integrity",
+    ),
+)

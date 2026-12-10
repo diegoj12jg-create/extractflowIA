@@ -23,7 +23,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import func, insert, inspect, select, text, update
 from sqlalchemy.engine import URL, Connection, ScalarResult, make_url
-from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -85,6 +85,7 @@ from extractflowia.adapters.postgresql.schema import (
 from extractflowia.adapters.postgresql.schema import (
     entities as entity_table,
 )
+from extractflowia.adapters.postgresql.schema_snapshots import PostgreSQLSchemaSnapshots
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
 from extractflowia.adapters.postgresql.variable_results import (
     PostgreSQLVariableResultRepository,
@@ -144,12 +145,22 @@ from extractflowia.application.roles import (
     RoleChange,
     role_change_permission,
 )
+from extractflowia.application.schema_compiler import compile_schema
+from extractflowia.application.schema_snapshots import (
+    READ_SCHEMA_SNAPSHOT,
+    SAVE_SCHEMA_SNAPSHOT,
+    SchemaSnapshots,
+)
 from extractflowia.application.telemetry import TelemetryBuffer
 from extractflowia.domain.entities import (
     Entity,
     EntityGroup,
     ExternalIdentifier,
     Project,
+)
+from extractflowia.domain.extraction_profiles import (
+    ExecutionSelection,
+    ExtractionProfile,
 )
 from extractflowia.domain.identity import (
     EntityGroupId,
@@ -161,6 +172,7 @@ from extractflowia.domain.identity import (
     VariableId,
     VariableResultId,
 )
+from extractflowia.domain.plugins import PluginCategory, PluginManifest, PluginReference
 from extractflowia.domain.results import (
     AcceptanceStatus,
     Availability,
@@ -174,6 +186,7 @@ from extractflowia.domain.temporal import (
     TemporalMetadata,
 )
 from extractflowia.domain.values import CanonicalValue, ValueKind, ValueMetadata
+from extractflowia.domain.variables import VariableDefinition
 from extractflowia.ports.artifacts import (
     ArtifactHoldKind,
     ArtifactId,
@@ -1401,6 +1414,98 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
             (SecurityAction.CREATE_ENTITY_GROUP, AuditOutcome.DENIED),
             (SecurityAction.READ_ENTITY_GROUP, AuditOutcome.DENIED),
         }
+
+    _run_live_case(scenario)
+
+
+def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        now = datetime.now(UTC)
+        project = Project(ProjectId(uuid4()), "Schema fixture", now, now)
+        other = replace(project, id=ProjectId(uuid4()))
+        async with PostgreSQLProjectPersistence(connection).transaction() as work:
+            await work.projects.add(project)
+            await work.projects.add(other)
+        name = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(name, str)
+        store = await PostgreSQLSchemaSnapshots.open(
+            connection, schema=name, revision=_migration_head()
+        )
+        audit = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        role = Role(
+            "schema-snapshot-fixture",
+            frozenset({SAVE_SCHEMA_SNAPSHOT, READ_SCHEMA_SNAPSHOT}),
+        )
+        assert await grants.grant(
+            RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        snapshots = SchemaSnapshots(AuthorizationService((role,), grants), store, audit)
+        definition = VariableDefinition(
+            VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            "Fixture",
+            "Fixture value",
+            ValueKind.DECIMAL,
+            minimum_value=Decimal("0.1000000000000000001"),
+        )
+        plugin = PluginManifest(
+            PluginReference(uuid4(), "v1"),
+            "Fixture",
+            "Fixture plugin",
+            PluginCategory.DOMAIN,
+            (definition,),
+        )
+        profile = ExtractionProfile(
+            uuid4(), "v1", "Fixture", "Fixture profile", frozenset({plugin.reference})
+        )
+        schema = compile_schema(
+            profile, ExecutionSelection(), (plugin,), framework_version="v1"
+        )
+        correlation = uuid4()
+        assert await snapshots.save(
+            actor, project.id, schema, correlation_id=correlation
+        )
+        assert not await snapshots.save(
+            actor, project.id, schema, correlation_id=correlation
+        )
+        assert (
+            await snapshots.get(
+                actor, project.id, schema.integrity_id, correlation_id=correlation
+            )
+            == schema
+        )
+        assert await store.get(other.id, schema.integrity_id) is None
+        with pytest.raises(AuthorizationDenied):
+            await snapshots.get(
+                actor, other.id, schema.integrity_id, correlation_id=correlation
+            )
+
+        with pytest.raises(IntegrityError) as rejected:
+            async with connection.begin_nested():
+                await connection.execute(
+                    text(
+                        "INSERT INTO extraction_schema_snapshots "
+                        "(project_id, integrity_id, payload) VALUES (:project, :digest, :payload)"
+                    ),
+                    {
+                        "project": other.id,
+                        "digest": schema.integrity_id,
+                        "payload": b"altered",
+                    },
+                )
+        assert isinstance(rejected.value.orig, psycopg.errors.CheckViolation)
+
+        result = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(security_audit_events.c.correlation_id == correlation)
+        )
+        assert [tuple(row) for row in result].count(
+            ("save_schema_snapshot", "approved")
+        ) == 1
 
     _run_live_case(scenario)
 

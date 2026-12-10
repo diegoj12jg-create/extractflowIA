@@ -26,6 +26,8 @@ class SecurityAction(StrEnum):
     REVOKE_ROLE = "revoke_role"
     CREATE_PROJECT = "create_project"
     UPDATE_PROJECT = "update_project"
+    SAVE_SCHEMA_SNAPSHOT = "save_schema_snapshot"
+    READ_SCHEMA_SNAPSHOT = "read_schema_snapshot"
     REGISTER_ENTITY = "register_entity"
     UPDATE_ENTITY = "update_entity"
     LIST_ENTITIES = "list_entities"
