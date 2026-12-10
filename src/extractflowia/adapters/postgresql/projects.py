@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import RowMapping, insert, select
+from sqlalchemy import RowMapping, func, insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -109,7 +109,12 @@ class PostgreSQLProjectRegistration:
 
     @classmethod
     async def open(
-        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+        cls,
+        bind: AsyncEngine | AsyncConnection,
+        *,
+        schema: str,
+        revision: str,
+        editing: bool = False,
     ) -> "PostgreSQLProjectRegistration":
         registration = cls(bind)
         await check_postgresql_bind_readiness(
@@ -118,7 +123,12 @@ class PostgreSQLProjectRegistration:
                 schema,
                 revision,
                 (
-                    RequiredTableAccess(projects.name, _PROJECT_PRIVILEGES),
+                    RequiredTableAccess(
+                        projects.name,
+                        _PROJECT_PRIVILEGES | {TablePrivilege.UPDATE}
+                        if editing
+                        else _PROJECT_PRIVILEGES,
+                    ),
                     RequiredTableAccess(
                         security_audit_events.name, frozenset({TablePrivilege.INSERT})
                     ),
@@ -168,6 +178,66 @@ class PostgreSQLProjectRegistration:
             raise PersistenceUnavailable(
                 "Project registration could not complete"
             ) from None
+
+    async def update_project(
+        self,
+        expected: Project,
+        replacement: Project,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        if (
+            replacement.id != expected.id
+            or replacement.created_at != expected.created_at
+        ):
+            raise ValueError("Project updates must preserve identity and creation time")
+        if (
+            replacement.name == expected.name
+            and replacement.description == expected.description
+        ):
+            return False
+        columns = projects.c
+        statement = (
+            update(projects)
+            .where(
+                columns.id == expected.id,
+                columns.created_at == expected.created_at,
+                columns.updated_at == expected.updated_at,
+                columns.name == expected.name,
+                columns.description == expected.description,
+            )
+            .values(
+                name=replacement.name,
+                description=replacement.description,
+                updated_at=func.greatest(
+                    func.statement_timestamp(),
+                    columns.updated_at + text("INTERVAL '1 microsecond'"),
+                ),
+            )
+            .returning(columns.id)
+        )
+        try:
+            async with self._sessions.begin() as session:
+                changed = await session.scalar(statement)
+                if changed is None:
+                    return False
+                await session.execute(
+                    security_audit_insert(
+                        SecurityAuditEvent(
+                            uuid4(),
+                            datetime.now(UTC),
+                            SecurityAction.UPDATE_PROJECT,
+                            AuditOutcome.APPROVED,
+                            correlation_id,
+                            actor,
+                            expected.id,
+                        )
+                    )
+                )
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable("Project update could not complete") from None
 
 
 class PostgreSQLEntityRegistration:

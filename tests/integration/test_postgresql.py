@@ -133,7 +133,11 @@ from extractflowia.application.entity_registration import (
     EntityImportConfirmation,
 )
 from extractflowia.application.metrics import OperationalMetrics
-from extractflowia.application.projects import CREATE_PROJECT, ProjectAdministration
+from extractflowia.application.projects import (
+    CREATE_PROJECT,
+    UPDATE_PROJECT,
+    ProjectAdministration,
+)
 from extractflowia.application.roles import (
     RoleAdministration,
     RoleChange,
@@ -1059,7 +1063,7 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
         assert isinstance(schema, str)
         head = _migration_head()
         project_store = await PostgreSQLProjectRegistration.open(
-            connection, schema=schema, revision=head
+            connection, schema=schema, revision=head, editing=True
         )
         entity_store = await PostgreSQLEntityRegistration.open(
             connection, schema=schema, revision=head
@@ -1070,7 +1074,7 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
         operator = Principal(uuid4(), PrincipalKind.USER)
         permissions = Role(
             "manual-registration-fixture",
-            frozenset({CREATE_PROJECT, REGISTER_ENTITY, LIST_ENTITIES}),
+            frozenset({CREATE_PROJECT, UPDATE_PROJECT, REGISTER_ENTITY, LIST_ENTITIES}),
         )
         assert await grants.grant(
             RoleGrant(admin, permissions.name, AccessScope(ScopeKind.PLATFORM)),
@@ -1155,6 +1159,48 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
             await directory.list_by_project(
                 operator, other.id, correlation_id=view, limit=1
             )
+
+        edit_id = uuid4()
+        with pytest.raises(AuthorizationDenied):
+            await projects.edit(
+                admin,
+                project,
+                name="Renamed project",
+                description="Updated fixture",
+                correlation_id=edit_id,
+            )
+        assert await projects.edit(
+            operator,
+            project,
+            name="Renamed project",
+            description="Updated fixture",
+            correlation_id=edit_id,
+        )
+        assert not await projects.edit(
+            operator,
+            project,
+            name="Renamed project",
+            description="Updated fixture",
+            correlation_id=edit_id,
+        )
+        async with persistence.transaction() as work:
+            updated = await work.projects.get(project.id)
+        assert updated is not None
+        assert (
+            updated.name == "Renamed project"
+            and updated.description == "Updated fixture"
+        )
+        assert (
+            updated.created_at == project.created_at
+            and updated.updated_at > project.updated_at
+        )
+        edits = await connection.execute(
+            select(security_audit_events.c.outcome).where(
+                security_audit_events.c.action == SecurityAction.UPDATE_PROJECT.value,
+                security_audit_events.c.correlation_id == edit_id,
+            )
+        )
+        assert sorted(edits.scalars()) == ["approved", "denied"]
 
     _run_live_case(scenario)
 

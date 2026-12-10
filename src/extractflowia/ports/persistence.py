@@ -139,6 +139,15 @@ class ProjectRegistrationStore(Protocol):
         """Create and audit a project, returning false for an identical retry."""
         ...
 
+    async def update_project(
+        self,
+        expected: Project,
+        replacement: Project,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool: ...
+
 
 class EntityGroupStore(Protocol):
     async def create(
