@@ -1,9 +1,10 @@
 """Validate project membership and compile an effective extraction configuration."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from extractflowia.domain.extraction_profiles import (
@@ -62,16 +63,27 @@ class PreparedExtraction:
     limits: tuple[ResolvedLimit, ...]
 
 
+class AvailablePluginCatalog(Protocol):
+    async def available(self) -> tuple[PluginManifest, ...]: ...
+
+
 class ExecutionPreflight:
     def __init__(
         self,
         authorization: AuthorizationService,
         persistence: ProjectPersistence,
         audit: SecurityAuditStore,
+        plugins: AvailablePluginCatalog,
+        *,
+        framework_version: str,
     ) -> None:
+        if not framework_version.strip():
+            raise ValueError("A framework version is required")
         self._authorization = authorization
         self._persistence = persistence
         self._audit = audit
+        self._plugins = plugins
+        self._framework_version = framework_version
 
     async def prepare(
         self,
@@ -80,9 +92,7 @@ class ExecutionPreflight:
         entity_ids: frozenset[EntityId],
         profile: ExtractionProfile,
         selection: ExecutionSelection,
-        available: Iterable[PluginManifest],
         *,
-        framework_version: str,
         defaults: Mapping[ConfigurationLayer, ExecutionLimits],
         restrictions: Mapping[LimitAuthority, ExecutionLimits],
         correlation_id: UUID,
@@ -97,7 +107,10 @@ class ExecutionPreflight:
         if any(limit.value is None for limit in limits):
             raise ExtractionPreflightError(PreflightIssue.LIMIT_UNSET)
         schema = compile_schema(
-            profile, selection, available, framework_version=framework_version
+            profile,
+            selection,
+            await self._plugins.available(),
+            framework_version=self._framework_version,
         )
         async with self._persistence.transaction() as work:
             existing = await work.entities.existing_ids(project_id, entity_ids)

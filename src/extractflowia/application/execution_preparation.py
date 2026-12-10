@@ -11,7 +11,6 @@ from extractflowia.domain.extraction_profiles import (
     ExtractionProfile,
 )
 from extractflowia.domain.identity import EntityId, ProjectId, SnapshotId
-from extractflowia.domain.plugins import PluginManifest
 from extractflowia.security.audit import (
     AuditOutcome,
     SecurityAction,
@@ -51,8 +50,6 @@ class PreparationRequest:
     entity_ids: frozenset[EntityId]
     profile: ExtractionProfile
     selection: ExecutionSelection
-    available: tuple[PluginManifest, ...]
-    framework_version: str
 
 
 class ExecutionPreparation:
@@ -110,8 +107,6 @@ class ExecutionPreparation:
             request.entity_ids,
             request.profile,
             request.selection,
-            request.available,
-            framework_version=request.framework_version,
             defaults=defaults,
             restrictions=restrictions,
             correlation_id=correlation_id,

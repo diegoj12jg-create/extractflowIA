@@ -1601,15 +1601,46 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             PluginCategory.DOMAIN,
             (definition,),
         )
+        dependency = replace(
+            plugin,
+            reference=PluginReference(uuid4(), "v1"),
+            category=PluginCategory.CORE,
+        )
+        plugin = replace(plugin, dependencies=(dependency.reference,))
+        plugin_store = PostgreSQLPluginCatalog(connection)
+        plugin_role = Role(
+            "preflight-catalog-fixture",
+            frozenset({REGISTER_PLUGIN, ACTIVATE_PLUGIN, DEACTIVATE_PLUGIN}),
+        )
+        assert await grants.grant(
+            RoleGrant(actor, plugin_role.name, AccessScope(ScopeKind.PLATFORM)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        catalog = PluginCatalogAdministration(
+            AuthorizationService((plugin_role,), grants),
+            plugin_store,
+            audit,
+            framework_version="v1",
+        )
+        for entry in (dependency, plugin):
+            assert await catalog.register(actor, entry, correlation_id=uuid4())
+            assert await catalog.set_active(
+                actor, entry.reference, active=True, correlation_id=uuid4()
+            )
         profile = ExtractionProfile(
             uuid4(), "v1", "Fixture", "Fixture profile", frozenset({plugin.reference})
         )
         schema = compile_schema(
-            profile, ExecutionSelection(), (plugin,), framework_version="v1"
+            profile, ExecutionSelection(), (plugin, dependency), framework_version="v1"
         )
         correlation = uuid4()
         preflight = ExecutionPreflight(
-            AuthorizationService((role,), grants), persistence, audit
+            AuthorizationService((role,), grants),
+            persistence,
+            audit,
+            plugin_store,
+            framework_version="v1",
         )
         defaults = {ConfigurationLayer.SYSTEM: ExecutionLimits(1000, 2, 100)}
         restrictions = {LimitAuthority.PROJECT: ExecutionLimits(1500, 2, 150)}
@@ -1619,8 +1650,6 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             frozenset({entity.id}),
             profile,
             ExecutionSelection(),
-            (plugin,),
-            framework_version="v1",
             defaults=defaults,
             restrictions=restrictions,
             correlation_id=correlation,
@@ -1642,8 +1671,6 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             frozenset({entity.id}),
             profile,
             ExecutionSelection(),
-            (plugin,),
-            "v1",
         )
         denied_actor = Principal(uuid4(), PrincipalKind.USER)
         denied_correlation = uuid4()
@@ -1718,6 +1745,21 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             )
         )
         assert capture_events == 1
+        assert await catalog.set_active(
+            actor, dependency.reference, active=False, correlation_id=uuid4()
+        )
+        unavailable_snapshot = SnapshotId(uuid4())
+        with pytest.raises(PluginResolutionError) as missing_dependency:
+            await preparation.capture(
+                actor,
+                unavailable_snapshot,
+                request,
+                defaults=defaults,
+                restrictions=restrictions,
+                correlation_id=correlation,
+            )
+        assert missing_dependency.value.issue is PluginResolutionIssue.MISSING_PLUGIN
+        assert await configurations.get(project.id, unavailable_snapshot) is None
         review = ExecutionConfigurationReview(
             AuthorizationService((role,), grants), configurations, audit
         )
