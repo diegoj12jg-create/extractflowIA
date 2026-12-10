@@ -78,7 +78,7 @@ security_audit_events = Table(
     Column("occurred_at", DateTime(timezone=True), nullable=False),
     Column("action", Text, nullable=False),
     Column("outcome", Text, nullable=False),
-    Column("correlation_id", Uuid, nullable=False, index=True),
+    Column("correlation_id", Uuid, nullable=False),
     Column("actor_id", Uuid),
     Column("actor_kind", Text),
     Column("resource_id", Uuid),
@@ -105,6 +105,13 @@ security_audit_events = Table(
         "AND action = 'rotate_credential' AND outcome = 'approved')",
         name="ck_security_audit_previous_credential_version",
     ),
+)
+
+Index(
+    "ix_security_audit_events_correlation_order",
+    security_audit_events.c.correlation_id,
+    security_audit_events.c.occurred_at,
+    security_audit_events.c.id,
 )
 
 

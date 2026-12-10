@@ -13,6 +13,7 @@ from .authorization import Principal
 
 class SecurityAction(StrEnum):
     AUTHENTICATE = "authenticate"
+    READ_SECURITY_AUDIT = "read_security_audit"
     REGISTER_CREDENTIAL = "register_credential"
     VALIDATE_CREDENTIAL = "validate_credential"
     ACTIVATE_CREDENTIAL = "activate_credential"
@@ -85,3 +86,28 @@ class SecurityAuditStore(Protocol):
     async def append(self, event: SecurityAuditEvent) -> None:
         """Persist the event durably or raise if persistence cannot be confirmed."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityAuditCursor:
+    occurred_at: datetime
+    event_id: UUID
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "occurred_at", timestamp_utc(self.occurred_at))
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityAuditPage:
+    events: tuple[SecurityAuditEvent, ...]
+    next_cursor: SecurityAuditCursor | None
+
+
+class SecurityAuditReader(Protocol):
+    async def list_by_correlation(
+        self,
+        correlation_id: UUID,
+        *,
+        limit: int,
+        after: SecurityAuditCursor | None = None,
+    ) -> SecurityAuditPage: ...

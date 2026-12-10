@@ -34,6 +34,7 @@ from extractflowia.adapters.postgresql.artifact_retention import (
     PostgreSQLArtifactRetention,
 )
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
+from extractflowia.adapters.postgresql.audit import PostgreSQLSecurityAuditReader
 from extractflowia.adapters.postgresql.connection import (
     PostgreSQLConnectionProfile,
     PostgreSQLTransport,
@@ -89,6 +90,7 @@ from extractflowia.application.artifacts import (
     ArtifactOperations,
     ArtifactRegistration,
 )
+from extractflowia.application.audit import READ_SECURITY_AUDIT, SecurityAuditReview
 from extractflowia.application.credentials import (
     ACTIVATE_CREDENTIAL,
     REGISTER_CREDENTIAL,
@@ -1091,6 +1093,81 @@ def test_live_credential_administration_checks_each_permission() -> None:
                 SecurityAction.ROTATE_CREDENTIAL,
             ]
         )
+
+    _run_live_case(scenario)
+
+
+def test_live_postgresql_pages_security_audit_only_for_authorized_reviewers() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        reader = await PostgreSQLSecurityAuditReader.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        writer = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        admin = Principal(uuid4(), PrincipalKind.USER)
+        denied = Principal(uuid4(), PrincipalKind.USER)
+        role = Role("audit-reader-fixture", frozenset({READ_SECURITY_AUDIT}))
+        assert await grants.grant(
+            RoleGrant(admin, role.name, AccessScope(ScopeKind.PLATFORM)),
+            actor=admin,
+            correlation_id=uuid4(),
+        )
+        review = SecurityAuditReview(
+            AuthorizationService((role,), grants), reader, writer
+        )
+        now = datetime.now(UTC)
+        target = uuid4()
+        request = uuid4()
+        affected = uuid4()
+        first = SecurityAuditEvent(
+            UUID(int=10),
+            now,
+            SecurityAction.ROTATE_CREDENTIAL,
+            AuditOutcome.APPROVED,
+            target,
+            admin,
+            affected,
+            credential_version=3,
+            previous_credential_version=1,
+        )
+        second = replace(first, id=UUID(int=30), actor=None)
+        unrelated = replace(first, id=UUID(int=20), correlation_id=uuid4())
+        for event in (second, unrelated, first):
+            await writer.append(event)
+
+        with pytest.raises(AuthorizationDenied):
+            await review.list_by_correlation(
+                denied, target, request_correlation_id=request, limit=1
+            )
+        page = await review.list_by_correlation(
+            admin, target, request_correlation_id=request, limit=1
+        )
+        assert page.events == (first,) and page.next_cursor is not None
+        last = await review.list_by_correlation(
+            admin,
+            target,
+            request_correlation_id=request,
+            limit=1,
+            after=page.next_cursor,
+        )
+        assert last.events == (second,) and last.next_cursor is None
+        with patch("extractflowia.application.audit.uuid4", return_value=first.id):
+            with pytest.raises(PersistenceUnavailable):
+                await review.list_by_correlation(
+                    admin, target, request_correlation_id=request, limit=1
+                )
+
+        review_events = await reader.list_by_correlation(request, limit=10)
+        assert len(review_events.events) == 3
+        assert {event.resource_id for event in review_events.events} == {target}
+        assert {event.action for event in review_events.events} == {
+            SecurityAction.READ_SECURITY_AUDIT
+        }
+        assert [event.outcome for event in review_events.events].count(
+            AuditOutcome.DENIED
+        ) == 1
 
     _run_live_case(scenario)
 
