@@ -96,7 +96,7 @@ security_audit_events = Table(
     CheckConstraint(
         "credential_version IS NULL OR (credential_version > 0 AND resource_id IS NOT NULL "
         "AND action IN ('register_credential', 'validate_credential', 'activate_credential', "
-        "'revoke_credential', 'rotate_credential'))",
+        "'disable_credential', 'revoke_credential', 'rotate_credential'))",
         name="ck_security_audit_credential_version",
     ),
     CheckConstraint(

@@ -199,6 +199,26 @@ class PostgreSQLCredentialMetadataStore:
             at,
         )
 
+    async def disable(
+        self,
+        expected: CredentialMetadata,
+        at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        replacement = expected.disable()
+        if replacement is expected:
+            return False
+        return await self._transition(
+            expected,
+            replacement,
+            SecurityAction.DISABLE_CREDENTIAL,
+            actor,
+            correlation_id,
+            at,
+        )
+
     async def revoke(
         self,
         expected: CredentialMetadata,

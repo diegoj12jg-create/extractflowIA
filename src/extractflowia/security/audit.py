@@ -17,6 +17,7 @@ class SecurityAction(StrEnum):
     REGISTER_CREDENTIAL = "register_credential"
     VALIDATE_CREDENTIAL = "validate_credential"
     ACTIVATE_CREDENTIAL = "activate_credential"
+    DISABLE_CREDENTIAL = "disable_credential"
     REVOKE_CREDENTIAL = "revoke_credential"
     ROTATE_CREDENTIAL = "rotate_credential"
     ENABLE_ACCOUNT = "enable_account"
@@ -64,6 +65,7 @@ class SecurityAuditEvent:
                 SecurityAction.REGISTER_CREDENTIAL,
                 SecurityAction.VALIDATE_CREDENTIAL,
                 SecurityAction.ACTIVATE_CREDENTIAL,
+                SecurityAction.DISABLE_CREDENTIAL,
                 SecurityAction.REVOKE_CREDENTIAL,
                 SecurityAction.ROTATE_CREDENTIAL,
             }

@@ -99,6 +99,7 @@ from extractflowia.application.artifacts import (
 from extractflowia.application.audit import READ_SECURITY_AUDIT, SecurityAuditReview
 from extractflowia.application.credentials import (
     ACTIVATE_CREDENTIAL,
+    DISABLE_CREDENTIAL,
     REGISTER_CREDENTIAL,
     REVOKE_CREDENTIAL,
     ROTATE_CREDENTIAL,
@@ -1059,6 +1060,7 @@ def test_live_credential_administration_checks_each_permission() -> None:
                     REGISTER_CREDENTIAL,
                     VALIDATE_CREDENTIAL_METADATA,
                     ACTIVATE_CREDENTIAL,
+                    DISABLE_CREDENTIAL,
                     REVOKE_CREDENTIAL,
                     ROTATE_CREDENTIAL,
                 }
@@ -1141,9 +1143,41 @@ def test_live_credential_administration_checks_each_permission() -> None:
                 replace(reference, version=2),
                 correlation_id=correlation,
             )
+        with pytest.raises(AuthorizationDenied):
+            await administration.disable(
+                validator_only, reference, correlation_id=correlation
+            )
         active = await store.get(reference)
         assert active is not None and active.status is CredentialStatus.ACTIVE
+        assert await administration.disable(
+            admin, reference, correlation_id=correlation
+        )
+        assert not await administration.disable(
+            admin, reference, correlation_id=correlation
+        )
+        disabled = await store.get(reference)
+        assert disabled is not None and disabled.status is CredentialStatus.DISABLED
+        assert disabled.revoked_at is None
+        assert await store.get_active(reference.id) is None
         assert await administration.revoke(admin, reference, correlation_id=correlation)
+        revoked = await store.get(reference)
+        assert revoked is not None and revoked.revoked_at is not None
+        assert not await administration.disable(
+            admin, reference, correlation_id=correlation
+        )
+        assert await store.get(reference) == revoked
+        disabled_events = await connection.scalar(
+            select(func.count())
+            .select_from(security_audit_events)
+            .where(
+                security_audit_events.c.resource_id == reference.id,
+                security_audit_events.c.credential_version == reference.version,
+                security_audit_events.c.action
+                == SecurityAction.DISABLE_CREDENTIAL.value,
+                security_audit_events.c.outcome == AuditOutcome.APPROVED.value,
+            )
+        )
+        assert disabled_events == 1
         assert reads == ["FIXTURE_SECRET"]
 
         result = await connection.execute(
@@ -1162,6 +1196,7 @@ def test_live_credential_administration_checks_each_permission() -> None:
             [
                 SecurityAction.REGISTER_CREDENTIAL,
                 SecurityAction.ACTIVATE_CREDENTIAL,
+                SecurityAction.DISABLE_CREDENTIAL,
                 SecurityAction.REVOKE_CREDENTIAL,
                 SecurityAction.ROTATE_CREDENTIAL,
             ]

@@ -37,6 +37,7 @@ from extractflowia.security.secrets import (
 REGISTER_CREDENTIAL = Permission("credential", "register")
 VALIDATE_CREDENTIAL_METADATA = Permission("credential", "validate")
 ACTIVATE_CREDENTIAL = Permission("credential", "activate")
+DISABLE_CREDENTIAL = Permission("credential", "disable")
 REVOKE_CREDENTIAL = Permission("credential", "revoke")
 ROTATE_CREDENTIAL = Permission("credential", "rotate")
 
@@ -44,6 +45,7 @@ _PERMISSIONS = {
     SecurityAction.REGISTER_CREDENTIAL: REGISTER_CREDENTIAL,
     SecurityAction.VALIDATE_CREDENTIAL: VALIDATE_CREDENTIAL_METADATA,
     SecurityAction.ACTIVATE_CREDENTIAL: ACTIVATE_CREDENTIAL,
+    SecurityAction.DISABLE_CREDENTIAL: DISABLE_CREDENTIAL,
     SecurityAction.REVOKE_CREDENTIAL: REVOKE_CREDENTIAL,
     SecurityAction.ROTATE_CREDENTIAL: ROTATE_CREDENTIAL,
 }
@@ -65,6 +67,15 @@ class CredentialAdministrationStore(CredentialMetadataReader, Protocol):
     ) -> bool: ...
 
     async def activate(
+        self,
+        expected: CredentialMetadata,
+        at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool: ...
+
+    async def disable(
         self,
         expected: CredentialMetadata,
         at: datetime,
@@ -156,6 +167,17 @@ class CredentialAdministration:
         )
         expected = await self._store.get(reference)
         return expected is not None and await self._store.activate(
+            expected, datetime.now(UTC), actor=actor, correlation_id=correlation_id
+        )
+
+    async def disable(
+        self, actor: Principal, reference: CredentialReference, *, correlation_id: UUID
+    ) -> bool:
+        await self._require(
+            actor, SecurityAction.DISABLE_CREDENTIAL, reference, correlation_id
+        )
+        expected = await self._store.get(reference)
+        return expected is not None and await self._store.disable(
             expected, datetime.now(UTC), actor=actor, correlation_id=correlation_id
         )
 

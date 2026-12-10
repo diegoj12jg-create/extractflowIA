@@ -144,6 +144,12 @@ class CredentialMetadata:
             raise ValueError("Activation requires a validated, unexpired replacement")
         return replace(self, status=CredentialStatus.ACTIVE)
 
+    def disable(self) -> "CredentialMetadata":
+        """Prevent new local use while preserving any revocation history."""
+        if self.status is CredentialStatus.DISABLED:
+            return self
+        return replace(self, status=CredentialStatus.DISABLED)
+
     def revoke(self, now: datetime) -> "CredentialMetadata":
         """Prevent future local use while preserving the first revocation timestamp."""
         if self.revoked_at is not None:
