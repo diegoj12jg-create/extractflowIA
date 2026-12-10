@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from math import isfinite
 
@@ -48,6 +50,7 @@ class TelemetryBuffer:
         self._dropped_on_overflow = 0
         self._failed_delivery = 0
         self._draining = False
+        self._delivery_running = False
 
     @property
     def status(self) -> TelemetryStatus:
@@ -85,7 +88,9 @@ class TelemetryBuffer:
                         await destination.write(event)
                 except asyncio.CancelledError:
                     self._failed_delivery += 1
-                    raise
+                    task = asyncio.current_task()
+                    if task is None or task.cancelling():
+                        raise
                 except Exception:
                     self._failed_delivery += 1
                 else:
@@ -93,3 +98,45 @@ class TelemetryBuffer:
         finally:
             self._draining = False
         return delivered
+
+    @asynccontextmanager
+    async def delivery(
+        self,
+        destination: OperationalEventDestination,
+        *,
+        interval_seconds: float,
+        batch_size: int,
+    ) -> AsyncIterator[None]:
+        """Run periodic delivery and attempt one final batch on normal shutdown."""
+        if isinstance(interval_seconds, bool) or not (
+            isfinite(interval_seconds) and interval_seconds > 0
+        ):
+            raise ValueError("Telemetry delivery interval must be positive and finite")
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("Telemetry batch size must be a positive integer")
+        if self._delivery_running:
+            raise RuntimeError("Telemetry delivery is already running")
+        self._delivery_running = True
+        stop = asyncio.Event()
+
+        async def run() -> None:
+            while not stop.is_set():
+                await self.drain(destination, max_events=batch_size)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
+                except TimeoutError:
+                    continue
+
+        worker = asyncio.create_task(run())
+        try:
+            yield
+            stop.set()
+            await worker
+            await self.drain(destination, max_events=batch_size)
+        finally:
+            try:
+                if not worker.done():
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+            finally:
+                self._delivery_running = False
