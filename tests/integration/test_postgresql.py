@@ -40,7 +40,12 @@ from extractflowia.application.accounts import (
     ENABLE_ACCOUNT,
     AccountAdministration,
 )
-from extractflowia.application.artifacts import ArtifactRegistration
+from extractflowia.application.artifacts import (
+    INSPECT_ARTIFACT,
+    REGISTER_ARTIFACT,
+    ArtifactOperations,
+    ArtifactRegistration,
+)
 from extractflowia.application.roles import (
     RoleAdministration,
     RoleChange,
@@ -544,10 +549,58 @@ async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -
     registration = ArtifactRegistration(
         catalog, store, "fixture-store", max_concurrent_writes=1
     )
-    payload = b"source artifact fixture"
-    ready = await registration.register(
-        first.id, ArtifactKind.SOURCE_DOCUMENT, "text/plain", BytesIO(payload)
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    bootstrap = Principal(uuid4(), PrincipalKind.USER)
+    roles = PostgreSQLRoleGrantStore(connection)
+    role = Role(
+        "fixture-artifact-writer", frozenset({REGISTER_ARTIFACT, INSPECT_ARTIFACT})
     )
+    assert await roles.grant(
+        RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, first.id)),
+        actor=bootstrap,
+        correlation_id=uuid4(),
+    )
+    operations = ArtifactOperations(
+        AuthorizationService((role,), roles),
+        registration,
+        PostgreSQLSecurityStore(connection),
+    )
+    payload = b"source artifact fixture"
+    correlation = uuid4()
+    with pytest.raises(AuthorizationDenied):
+        await operations.register(
+            actor,
+            second.id,
+            ArtifactKind.SOURCE_DOCUMENT,
+            "text/plain",
+            BytesIO(payload),
+            correlation_id=correlation,
+        )
+    assert list(root.iterdir()) == []
+    ready = await operations.register(
+        actor,
+        first.id,
+        ArtifactKind.SOURCE_DOCUMENT,
+        "text/plain",
+        BytesIO(payload),
+        correlation_id=correlation,
+    )
+    assert (
+        await operations.inspect(actor, first.id, ready.id, correlation_id=correlation)
+        == ready
+    )
+    audit = await connection.execute(
+        select(
+            security_audit_events.c.action,
+            security_audit_events.c.outcome,
+            security_audit_events.c.resource_id,
+        ).where(security_audit_events.c.correlation_id == correlation)
+    )
+    assert {tuple(row) for row in audit} == {
+        ("register_artifact", "denied", second.id),
+        ("register_artifact", "approved", first.id),
+        ("inspect_artifact", "approved", ready.id),
+    }
     assert ready.reference is not None
     assert ready.reference.sha256 == sha256(payload).hexdigest()
     assert await catalog.find(first.id, ready.id) == ready

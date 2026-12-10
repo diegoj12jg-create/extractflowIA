@@ -17,6 +17,10 @@ class SecurityAction(StrEnum):
     DISABLE_ACCOUNT = "disable_account"
     GRANT_ROLE = "grant_role"
     REVOKE_ROLE = "revoke_role"
+    REGISTER_ARTIFACT = "register_artifact"
+    INSPECT_ARTIFACT = "inspect_artifact"
+    LIST_PENDING_ARTIFACTS = "list_pending_artifacts"
+    RECONCILE_ARTIFACT = "reconcile_artifact"
 
 
 class AuditOutcome(StrEnum):

@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import BinaryIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from extractflowia.domain.identity import ProjectId
 from extractflowia.ports.artifacts import (
@@ -19,6 +19,25 @@ from extractflowia.ports.artifacts import (
     ArtifactStore,
     ArtifactUnavailable,
 )
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+    SecurityAuditStore,
+)
+from extractflowia.security.authorization import (
+    AccessScope,
+    AuthorizationDenied,
+    AuthorizationService,
+    Permission,
+    Principal,
+    ScopeKind,
+)
+
+REGISTER_ARTIFACT = Permission("artifact", "register")
+INSPECT_ARTIFACT = Permission("artifact", "inspect")
+LIST_PENDING_ARTIFACTS = Permission("artifact", "list_pending")
+RECONCILE_ARTIFACT = Permission("artifact", "reconcile")
 
 
 class ArtifactRegistration:
@@ -96,6 +115,23 @@ class ArtifactRegistration:
             return current
         raise ArtifactUnavailable("Artifact registration could not be confirmed")
 
+    async def find(
+        self, project_id: ProjectId, artifact_id: ArtifactId
+    ) -> ArtifactRecord | None:
+        record = await self._catalog.find(project_id, artifact_id)
+        return (
+            record
+            if record is not None and record.store_name == self._store_name
+            else None
+        )
+
+    async def list_pending(
+        self, project_id: ProjectId, *, before: datetime, limit: int
+    ) -> tuple[ArtifactRecord, ...]:
+        return await self._catalog.list_pending(
+            project_id, self._store_name, before=before, limit=limit
+        )
+
     async def _take_slot(self) -> None:
         if self._slots.locked():
             raise ArtifactUnavailable("Artifact I/O capacity is exhausted")
@@ -130,3 +166,134 @@ class ArtifactRegistration:
         self._slots.release()
         if not work.cancelled():
             work.exception()
+
+
+class ArtifactOperations:
+    """Apply project-scoped permissions and audit decisions before using artifact storage."""
+
+    def __init__(
+        self,
+        authorization: AuthorizationService,
+        registration: ArtifactRegistration,
+        audit: SecurityAuditStore,
+    ) -> None:
+        self._authorization = authorization
+        self._registration = registration
+        self._audit = audit
+
+    async def register(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        kind: ArtifactKind,
+        media_type: str,
+        source: BinaryIO,
+        *,
+        correlation_id: UUID,
+    ) -> ArtifactRecord:
+        await self._require(
+            actor,
+            project_id,
+            REGISTER_ARTIFACT,
+            SecurityAction.REGISTER_ARTIFACT,
+            correlation_id,
+            project_id,
+        )
+        return await self._registration.register(project_id, kind, media_type, source)
+
+    async def inspect(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        artifact_id: ArtifactId,
+        *,
+        correlation_id: UUID,
+    ) -> ArtifactRecord | None:
+        await self._require(
+            actor,
+            project_id,
+            INSPECT_ARTIFACT,
+            SecurityAction.INSPECT_ARTIFACT,
+            correlation_id,
+            artifact_id,
+        )
+        return await self._registration.find(project_id, artifact_id)
+
+    async def list_pending(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        *,
+        before: datetime,
+        limit: int,
+        correlation_id: UUID,
+    ) -> tuple[ArtifactRecord, ...]:
+        await self._require(
+            actor,
+            project_id,
+            LIST_PENDING_ARTIFACTS,
+            SecurityAction.LIST_PENDING_ARTIFACTS,
+            correlation_id,
+            project_id,
+        )
+        return await self._registration.list_pending(
+            project_id, before=before, limit=limit
+        )
+
+    async def reconcile(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        expected: ArtifactReference,
+        *,
+        correlation_id: UUID,
+    ) -> ArtifactRecord:
+        """Reconcile using an expected reference provided by a trusted internal workflow."""
+        await self._require(
+            actor,
+            project_id,
+            RECONCILE_ARTIFACT,
+            SecurityAction.RECONCILE_ARTIFACT,
+            correlation_id,
+            expected.id,
+        )
+        return await self._registration.reconcile(project_id, expected)
+
+    async def _require(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        permission: Permission,
+        action: SecurityAction,
+        correlation_id: UUID,
+        resource_id: UUID,
+    ) -> None:
+        try:
+            await self._authorization.require(
+                actor, permission, AccessScope(ScopeKind.PROJECT, project_id)
+            )
+        except AuthorizationDenied:
+            approved = False
+        else:
+            approved = True
+
+        try:
+            await self._audit.append(
+                SecurityAuditEvent(
+                    uuid4(),
+                    datetime.now(UTC),
+                    action,
+                    AuditOutcome.APPROVED if approved else AuditOutcome.DENIED,
+                    correlation_id,
+                    actor,
+                    resource_id,
+                )
+            )
+        except Exception:
+            audit_available = False
+        else:
+            audit_available = True
+        if not approved:
+            raise AuthorizationDenied("Operation not authorized")
+        if not audit_available:
+            raise ArtifactUnavailable("Artifact operation could not be audited")
