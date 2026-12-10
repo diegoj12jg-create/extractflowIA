@@ -28,6 +28,11 @@ from extractflowia.adapters.postgresql.schema import (
     security_audit_events,
 )
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
+from extractflowia.application.accounts import (
+    DISABLE_ACCOUNT,
+    ENABLE_ACCOUNT,
+    AccountAdministration,
+)
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.ports.persistence import (
@@ -44,7 +49,16 @@ from extractflowia.security.authentication import (
     AuthenticationService,
     LoginAccount,
 )
-from extractflowia.security.authorization import Principal, PrincipalKind
+from extractflowia.security.authorization import (
+    AccessScope,
+    AuthorizationDenied,
+    AuthorizationService,
+    Principal,
+    PrincipalKind,
+    Role,
+    RoleGrant,
+    ScopeKind,
+)
 from extractflowia.security.passwords import PasswordCredentials
 from extractflowia.security.secrets import SecretValue
 from extractflowia.security.sessions import (
@@ -260,6 +274,19 @@ async def _account_maintenance(connection: AsyncConnection) -> None:
     sessions = SessionService(store, timedelta(minutes=10))
     user = Principal(uuid4(), PrincipalKind.USER)
     administrator = Principal(uuid4(), PrincipalKind.USER)
+    role = Role(
+        "fixture-account-administrator", frozenset({DISABLE_ACCOUNT, ENABLE_ACCOUNT})
+    )
+
+    class TestGrants:
+        async def for_principal(self, principal: Principal) -> tuple[RoleGrant, ...]:
+            if principal != administrator:
+                return ()
+            return (RoleGrant(principal, role.name, AccessScope(ScopeKind.PLATFORM)),)
+
+    administration = AccountAdministration(
+        AuthorizationService((role,), TestGrants()), accounts, store
+    )
     await accounts.create(
         LoginAccount(
             "maintenance-fixture",
@@ -280,27 +307,33 @@ async def _account_maintenance(connection: AsyncConnection) -> None:
         user,
     )
     await store.append(existing)
+    with pytest.raises(AuthorizationDenied):
+        await administration.set_active(
+            user, user.id, False, correlation_id=correlation
+        )
+    assert await sessions.authenticate(token) == user
+
     with patch(
         "extractflowia.adapters.postgresql.login.uuid4", return_value=existing.id
     ):
         with pytest.raises(PersistenceConstraintViolation):
-            await accounts.set_active(
-                user.id, False, actor=administrator, correlation_id=correlation
+            await administration.set_active(
+                administrator, user.id, False, correlation_id=correlation
             )
     assert await sessions.authenticate(token) == user
 
-    assert await accounts.set_active(
-        user.id, False, actor=administrator, correlation_id=correlation
+    assert await administration.set_active(
+        administrator, user.id, False, correlation_id=correlation
     )
-    assert not await accounts.set_active(
-        user.id, False, actor=administrator, correlation_id=correlation
+    assert not await administration.set_active(
+        administrator, user.id, False, correlation_id=correlation
     )
     with pytest.raises(InvalidSession):
         await sessions.authenticate(token)
     with pytest.raises(SessionUnavailable):
         await sessions.issue_for_authenticated_user(user)
-    assert await accounts.set_active(
-        user.id, True, actor=administrator, correlation_id=correlation
+    assert await administration.set_active(
+        administrator, user.id, True, correlation_id=correlation
     )
     with pytest.raises(InvalidSession):
         await sessions.authenticate(token)
@@ -311,9 +344,12 @@ async def _account_maintenance(connection: AsyncConnection) -> None:
             security_audit_events.c.resource_id == user.id
         )
     )
-    assert {(row.action, row.actor_id, row.correlation_id) for row in audit} == {
-        ("disable_account", administrator.id, correlation),
-        ("enable_account", administrator.id, correlation),
+    assert {
+        (row.action, row.outcome, row.actor_id, row.correlation_id) for row in audit
+    } == {
+        ("disable_account", "denied", user.id, correlation),
+        ("disable_account", "approved", administrator.id, correlation),
+        ("enable_account", "approved", administrator.id, correlation),
     }
 
     assert await accounts.take_attempt("old-account", "old-client")
