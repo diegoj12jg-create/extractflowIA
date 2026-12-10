@@ -250,7 +250,12 @@ class PostgreSQLEntityRegistration:
 
     @classmethod
     async def open(
-        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+        cls,
+        bind: AsyncEngine | AsyncConnection,
+        *,
+        schema: str,
+        revision: str,
+        editing: bool = False,
     ) -> "PostgreSQLEntityRegistration":
         registration = cls(bind)
         await check_postgresql_bind_readiness(
@@ -259,7 +264,12 @@ class PostgreSQLEntityRegistration:
                 schema,
                 revision,
                 (
-                    RequiredTableAccess(entities.name, _PROJECT_PRIVILEGES),
+                    RequiredTableAccess(
+                        entities.name,
+                        _PROJECT_PRIVILEGES | {TablePrivilege.UPDATE}
+                        if editing
+                        else _PROJECT_PRIVILEGES,
+                    ),
                     RequiredTableAccess(
                         entity_external_identities.name,
                         frozenset({TablePrivilege.INSERT}),
@@ -306,6 +316,71 @@ class PostgreSQLEntityRegistration:
             raise PersistenceUnavailable(
                 "Entity registration could not complete"
             ) from None
+
+    async def update_entity(
+        self,
+        expected: Entity,
+        replacement: Entity,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        if (
+            expected.id != replacement.id
+            or expected.project_id != replacement.project_id
+            or expected.created_at != replacement.created_at
+            or expected.external_ids != replacement.external_ids
+        ):
+            raise ValueError(
+                "Entity metadata updates must preserve identity, project and creation time"
+            )
+        if (
+            expected.name == replacement.name
+            and expected.entity_type == replacement.entity_type
+            and expected.aliases == replacement.aliases
+        ):
+            return False
+        columns = entities.c
+        statement = (
+            update(entities)
+            .where(
+                columns.project_id == expected.project_id,
+                columns.id == expected.id,
+                columns.updated_at == expected.updated_at,
+                columns.created_at == expected.created_at,
+            )
+            .values(
+                name=replacement.name,
+                entity_type=replacement.entity_type,
+                aliases=list(replacement.aliases),
+                updated_at=func.greatest(
+                    func.statement_timestamp(),
+                    columns.updated_at + text("INTERVAL '1 microsecond'"),
+                ),
+            )
+            .returning(columns.id)
+        )
+        try:
+            async with self._sessions.begin() as session:
+                changed = await session.scalar(statement)
+                if changed is None:
+                    return False
+                await session.execute(
+                    security_audit_insert(
+                        SecurityAuditEvent(
+                            uuid4(),
+                            datetime.now(UTC),
+                            SecurityAction.UPDATE_ENTITY,
+                            AuditOutcome.APPROVED,
+                            correlation_id,
+                            actor,
+                            expected.id,
+                        )
+                    )
+                )
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable("Entity update could not complete") from None
 
     async def _resolve_conflict(self, entity: Entity) -> EntityRegistrationOutcome:
         try:

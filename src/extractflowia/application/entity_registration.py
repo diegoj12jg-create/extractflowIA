@@ -1,6 +1,6 @@
 """Confirm a validated entity preview under project-scoped authorization."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid5
 
@@ -28,6 +28,7 @@ from extractflowia.security.authorization import (
 from .entity_import import EntityImportPreview, EntityImportProblem, InvalidEntityImport
 
 REGISTER_ENTITY = Permission("entity", "register")
+UPDATE_ENTITY = Permission("entity", "update")
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,12 +116,42 @@ class EntityImportConfirmation:
             entity, actor=actor, correlation_id=correlation_id
         )
 
+    async def edit_manual(
+        self,
+        actor: Principal,
+        expected: Entity,
+        *,
+        name: str,
+        entity_type: str,
+        aliases: tuple[str, ...],
+        correlation_id: UUID,
+    ) -> bool:
+        await self._require(
+            actor,
+            expected.project_id,
+            correlation_id,
+            permission=UPDATE_ENTITY,
+            action=SecurityAction.UPDATE_ENTITY,
+        )
+        replacement = replace(
+            expected, name=name, entity_type=entity_type, aliases=aliases
+        )
+        return await self._entities.update_entity(
+            expected, replacement, actor=actor, correlation_id=correlation_id
+        )
+
     async def _require(
-        self, actor: Principal, project_id: ProjectId, correlation_id: UUID
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        correlation_id: UUID,
+        *,
+        permission: Permission = REGISTER_ENTITY,
+        action: SecurityAction = SecurityAction.REGISTER_ENTITY,
     ) -> None:
         try:
             await self._authorization.require(
-                actor, REGISTER_ENTITY, AccessScope(ScopeKind.PROJECT, project_id)
+                actor, permission, AccessScope(ScopeKind.PROJECT, project_id)
             )
         except AuthorizationDenied:
             pass
@@ -132,7 +163,7 @@ class EntityImportConfirmation:
                 SecurityAuditEvent(
                     uuid4(),
                     datetime.now(UTC),
-                    SecurityAction.REGISTER_ENTITY,
+                    action,
                     AuditOutcome.DENIED,
                     correlation_id,
                     actor,

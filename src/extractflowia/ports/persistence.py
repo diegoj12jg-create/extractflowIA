@@ -131,6 +131,15 @@ class EntityRegistrationStore(Protocol):
         """Persist an entity and its mandatory audit event together."""
         ...
 
+    async def update_entity(
+        self,
+        expected: Entity,
+        replacement: Entity,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool: ...
+
 
 class ProjectRegistrationStore(Protocol):
     async def register_project(

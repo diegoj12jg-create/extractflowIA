@@ -27,6 +27,7 @@ class SecurityAction(StrEnum):
     CREATE_PROJECT = "create_project"
     UPDATE_PROJECT = "update_project"
     REGISTER_ENTITY = "register_entity"
+    UPDATE_ENTITY = "update_entity"
     LIST_ENTITIES = "list_entities"
     CREATE_ENTITY_GROUP = "create_entity_group"
     UPDATE_ENTITY_GROUP = "update_entity_group"

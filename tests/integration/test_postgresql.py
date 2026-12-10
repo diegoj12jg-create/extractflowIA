@@ -130,6 +130,7 @@ from extractflowia.application.entity_import import (
 )
 from extractflowia.application.entity_registration import (
     REGISTER_ENTITY,
+    UPDATE_ENTITY,
     EntityImportConfirmation,
 )
 from extractflowia.application.metrics import OperationalMetrics
@@ -1066,7 +1067,7 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
             connection, schema=schema, revision=head, editing=True
         )
         entity_store = await PostgreSQLEntityRegistration.open(
-            connection, schema=schema, revision=head
+            connection, schema=schema, revision=head, editing=True
         )
         audit = PostgreSQLSecurityStore(connection)
         grants = PostgreSQLRoleGrantStore(connection)
@@ -1074,7 +1075,15 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
         operator = Principal(uuid4(), PrincipalKind.USER)
         permissions = Role(
             "manual-registration-fixture",
-            frozenset({CREATE_PROJECT, UPDATE_PROJECT, REGISTER_ENTITY, LIST_ENTITIES}),
+            frozenset(
+                {
+                    CREATE_PROJECT,
+                    UPDATE_PROJECT,
+                    REGISTER_ENTITY,
+                    UPDATE_ENTITY,
+                    LIST_ENTITIES,
+                }
+            ),
         )
         assert await grants.grant(
             RoleGrant(admin, permissions.name, AccessScope(ScopeKind.PLATFORM)),
@@ -1201,6 +1210,44 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
             )
         )
         assert sorted(edits.scalars()) == ["approved", "denied"]
+
+        entity_edit = uuid4()
+        assert await entities.edit_manual(
+            operator,
+            entity,
+            name="Updated entity",
+            entity_type="site",
+            aliases=("Alternate name",),
+            correlation_id=entity_edit,
+        )
+        assert not await entities.edit_manual(
+            operator,
+            entity,
+            name="Stale entity",
+            entity_type="site",
+            aliases=(),
+            correlation_id=entity_edit,
+        )
+        async with persistence.transaction() as work:
+            edited_entity = await work.entities.get(project.id, entity.id)
+        assert edited_entity is not None
+        assert edited_entity.name == "Updated entity"
+        assert edited_entity.entity_type == "site"
+        assert edited_entity.aliases == ("Alternate name",)
+        assert edited_entity.external_ids == entity.external_ids
+        assert (
+            await connection.scalar(
+                select(func.count())
+                .select_from(security_audit_events)
+                .where(
+                    security_audit_events.c.correlation_id == entity_edit,
+                    security_audit_events.c.action
+                    == SecurityAction.UPDATE_ENTITY.value,
+                    security_audit_events.c.outcome == AuditOutcome.APPROVED.value,
+                )
+            )
+            == 1
+        )
 
     _run_live_case(scenario)
 
