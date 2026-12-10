@@ -32,6 +32,8 @@ class SecurityAction(StrEnum):
     SAVE_SCHEMA_SNAPSHOT = "save_schema_snapshot"
     READ_SCHEMA_SNAPSHOT = "read_schema_snapshot"
     REGISTER_PLUGIN = "register_plugin"
+    REVISE_PLUGIN = "revise_plugin"
+    DUPLICATE_PLUGIN = "duplicate_plugin"
     ACTIVATE_PLUGIN = "activate_plugin"
     DEACTIVATE_PLUGIN = "deactivate_plugin"
     REGISTER_ENTITY = "register_entity"

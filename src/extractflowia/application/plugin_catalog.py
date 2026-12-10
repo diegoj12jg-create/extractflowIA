@@ -1,5 +1,6 @@
 """Authorize administration of versioned declarative plugins."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -20,12 +21,20 @@ from extractflowia.security.authorization import (
     ScopeKind,
 )
 
+REVISE_PLUGIN = Permission("plugin", "revise")
+DUPLICATE_PLUGIN = Permission("plugin", "duplicate")
 REGISTER_PLUGIN = Permission("plugin", "register")
 ACTIVATE_PLUGIN = Permission("plugin", "activate")
 DEACTIVATE_PLUGIN = Permission("plugin", "deactivate")
 
 
+class PluginRevisionError(ValueError):
+    """The requested change violates the versioning contract."""
+
+
 class PluginCatalogStore(Protocol):
+    async def get(self, reference: PluginReference) -> PluginManifest | None: ...
+
     async def register(
         self, manifest: PluginManifest, event: SecurityAuditEvent
     ) -> bool: ...
@@ -74,6 +83,66 @@ class PluginCatalogAdministration:
             correlation_id,
         )
         return await self._store.register(manifest, event)
+
+    async def revise(
+        self,
+        actor: Principal,
+        source: PluginReference,
+        revised: PluginManifest,
+        *,
+        correlation_id: UUID,
+    ) -> bool:
+        """Register a new version of the same plugin from a known historical version."""
+        event = await self._authorize(
+            actor,
+            revised.reference,
+            REVISE_PLUGIN,
+            SecurityAction.REVISE_PLUGIN,
+            correlation_id,
+        )
+        if revised.reference.id != source.id or revised.reference == source:
+            raise PluginRevisionError(
+                "A revision requires a new version of the same plugin"
+            )
+        original = await self._require_version(source)
+        definitions = {item.reference: item for item in original.variables}
+        if any(
+            item.reference in definitions and item != definitions[item.reference]
+            for item in revised.variables
+        ):
+            raise PluginRevisionError(
+                "Changed variable definitions require a new version"
+            )
+        return await self._store.register(revised, event)
+
+    async def duplicate(
+        self,
+        actor: Principal,
+        source: PluginReference,
+        target: PluginReference,
+        *,
+        name: str,
+        correlation_id: UUID,
+    ) -> bool:
+        """Register a copy as a distinct plugin while preserving variable references."""
+        event = await self._authorize(
+            actor,
+            target,
+            DUPLICATE_PLUGIN,
+            SecurityAction.DUPLICATE_PLUGIN,
+            correlation_id,
+        )
+        if target.id == source.id:
+            raise PluginRevisionError("A duplicate requires a distinct plugin identity")
+        original = await self._require_version(source)
+        duplicate = replace(original, reference=target, name=name)
+        return await self._store.register(duplicate, event)
+
+    async def _require_version(self, reference: PluginReference) -> PluginManifest:
+        manifest = await self._store.get(reference)
+        if manifest is None:
+            raise PluginRevisionError("The source plugin version is not registered")
+        return manifest
 
     async def set_active(
         self,

@@ -164,8 +164,11 @@ from extractflowia.application.metrics import OperationalMetrics
 from extractflowia.application.plugin_catalog import (
     ACTIVATE_PLUGIN,
     DEACTIVATE_PLUGIN,
+    DUPLICATE_PLUGIN,
     REGISTER_PLUGIN,
+    REVISE_PLUGIN,
     PluginCatalogAdministration,
+    PluginRevisionError,
 )
 from extractflowia.application.plugin_discovery import (
     PluginDiscovery,
@@ -1471,7 +1474,15 @@ def test_live_plugin_versions_preserve_history_and_audit_availability(
         actor = Principal(uuid4(), PrincipalKind.USER)
         role = Role(
             "plugin-fixture",
-            frozenset({REGISTER_PLUGIN, ACTIVATE_PLUGIN, DEACTIVATE_PLUGIN}),
+            frozenset(
+                {
+                    REGISTER_PLUGIN,
+                    ACTIVATE_PLUGIN,
+                    DEACTIVATE_PLUGIN,
+                    REVISE_PLUGIN,
+                    DUPLICATE_PLUGIN,
+                }
+            ),
         )
         assert await grants.grant(
             RoleGrant(actor, role.name, AccessScope(ScopeKind.PLATFORM)),
@@ -1594,6 +1605,72 @@ def test_live_plugin_versions_preserve_history_and_audit_availability(
         retried = await discovery.discover(actor, correlation_id=uuid4())
         assert retried[0].outcome is PluginDiscoveryOutcome.EXISTING
         assert retried[1:] == result[1:]
+
+        revision_correlation = uuid4()
+        revised_definition = replace(definition, minimum_value=Decimal("0.2"))
+        revised = replace(
+            plugin,
+            reference=PluginReference(plugin.reference.id, "v4"),
+            variables=(revised_definition,),
+        )
+        with pytest.raises(AuthorizationDenied):
+            await catalog.revise(
+                denied, plugin.reference, revised, correlation_id=revision_correlation
+            )
+        with pytest.raises(PluginRevisionError, match="Changed variable definitions"):
+            await catalog.revise(
+                actor, plugin.reference, revised, correlation_id=revision_correlation
+            )
+        revised = replace(
+            revised,
+            variables=(
+                replace(
+                    revised_definition,
+                    reference=replace(definition.reference, version="v2"),
+                ),
+            ),
+        )
+        assert await catalog.revise(
+            actor, plugin.reference, revised, correlation_id=revision_correlation
+        )
+        assert not await catalog.revise(
+            actor, plugin.reference, revised, correlation_id=revision_correlation
+        )
+        target = PluginReference(uuid4(), "v1")
+        with pytest.raises(PluginRevisionError, match="distinct plugin identity"):
+            await catalog.duplicate(
+                actor,
+                plugin.reference,
+                revised.reference,
+                name="Copied",
+                correlation_id=revision_correlation,
+            )
+        assert await catalog.duplicate(
+            actor,
+            revised.reference,
+            target,
+            name="Copied",
+            correlation_id=revision_correlation,
+        )
+        assert await store.get(plugin.reference) == plugin
+        assert await store.get(revised.reference) == revised
+        assert await store.get(target) == replace(
+            revised, reference=target, name="Copied"
+        )
+        assert await store.available() == (dependency,)
+
+        revision_events = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(security_audit_events.c.correlation_id == revision_correlation)
+        )
+        assert sorted(tuple(row) for row in revision_events) == sorted(
+            [
+                (SecurityAction.REVISE_PLUGIN, AuditOutcome.DENIED),
+                (SecurityAction.REVISE_PLUGIN, AuditOutcome.APPROVED),
+                (SecurityAction.DUPLICATE_PLUGIN, AuditOutcome.APPROVED),
+            ]
+        )
 
     _run_live_case(scenario)
 
