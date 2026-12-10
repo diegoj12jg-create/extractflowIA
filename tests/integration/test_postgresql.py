@@ -21,6 +21,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from extractflowia.adapters.environment_secrets import (
@@ -1257,6 +1258,7 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
         url.username,
         reference,
         transport=PostgreSQLTransport.LOCAL_LOOPBACK,
+        connection_timeout_seconds=2,
         max_connections=1,
     )
     locator = SecretLocator(ENVIRONMENT_PROVIDER, "database-fixture")
@@ -1304,6 +1306,22 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
                 )
             assert failure.value.issue is ReadinessIssue.TABLE_UNAVAILABLE
             assert await check_postgresql_health(engine) == health
+            async with engine.connect() as held:
+                backend = await held.scalar(text("SELECT pg_catalog.pg_backend_pid()"))
+                with pytest.raises(PoolTimeout):
+                    async with asyncio.timeout(5), engine.connect():
+                        pytest.fail("The pool exceeded the configured connection limit")
+                assert (
+                    await held.scalar(text("SELECT pg_catalog.pg_backend_pid()"))
+                    == backend
+                )
+                assert reads == ["FIXTURE_DB"]
+            async with engine.connect() as recovered:
+                assert (
+                    await recovered.scalar(text("SELECT pg_catalog.pg_backend_pid()"))
+                    == backend
+                )
+            assert reads == ["FIXTURE_DB"]
             await engine.dispose()
             assert await check_postgresql_health(engine) == health
             assert reads == ["FIXTURE_DB", "FIXTURE_DB"]
