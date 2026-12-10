@@ -152,6 +152,11 @@ from extractflowia.application.execution_preflight import (
     ExtractionPreflightError,
     PreflightIssue,
 )
+from extractflowia.application.execution_preparation import (
+    CAPTURE_EXTRACTION_CONFIGURATION,
+    ExecutionPreparation,
+    PreparationRequest,
+)
 from extractflowia.application.metrics import OperationalMetrics
 from extractflowia.application.projects import (
     CREATE_PROJECT,
@@ -1465,6 +1470,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
                     SAVE_SCHEMA_SNAPSHOT,
                     READ_SCHEMA_SNAPSHOT,
                     PREPARE_EXTRACTION,
+                    CAPTURE_EXTRACTION_CONFIGURATION,
                     READ_EXTRACTION_CONFIGURATION,
                 }
             ),
@@ -1516,30 +1522,68 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert prepared.schema == schema and prepared.entity_ids == (entity.id,)
         assert prepared.profile_version == profile.version
         assert [limit.value for limit in prepared.limits] == [1000, 2, 100]
+        configurations = PostgreSQLExecutionConfigurations(connection)
+        snapshot_id = SnapshotId(uuid4())
+        preparation = ExecutionPreparation(
+            AuthorizationService((role,), grants),
+            preflight,
+            snapshots,
+            configurations,
+            audit,
+        )
+        request = PreparationRequest(
+            project.id,
+            frozenset({entity.id}),
+            profile,
+            ExecutionSelection(),
+            (plugin,),
+            "v1",
+        )
+        denied_actor = Principal(uuid4(), PrincipalKind.USER)
+        denied_correlation = uuid4()
+        with pytest.raises(AuthorizationDenied):
+            await preparation.capture(
+                denied_actor,
+                snapshot_id,
+                request,
+                defaults=defaults,
+                restrictions=restrictions,
+                correlation_id=denied_correlation,
+            )
+        denied_event = await connection.scalar(
+            select(security_audit_events.c.action).where(
+                security_audit_events.c.correlation_id == denied_correlation,
+                security_audit_events.c.outcome == AuditOutcome.DENIED.value,
+            )
+        )
+        assert denied_event == SecurityAction.CAPTURE_EXTRACTION_CONFIGURATION.value
+        assert await store.get(project.id, schema.integrity_id) is None
         with pytest.raises(ExtractionPreflightError) as refused_selection:
-            await preflight.prepare(
+            await preparation.capture(
                 actor,
-                project.id,
-                frozenset({entity.id, foreign.id}),
-                profile,
-                ExecutionSelection(),
-                (plugin,),
-                framework_version="v1",
+                snapshot_id,
+                replace(request, entity_ids=frozenset({entity.id, foreign.id})),
                 defaults=defaults,
                 restrictions=restrictions,
                 correlation_id=correlation,
             )
         assert refused_selection.value.issue is PreflightIssue.ENTITY_UNAVAILABLE
-        assert await snapshots.save(
-            actor, project.id, schema, correlation_id=correlation
-        )
+        assert await store.get(project.id, schema.integrity_id) is None
+        assert await configurations.get(project.id, snapshot_id) is None
+        for _ in range(2):
+            assert (
+                await preparation.capture(
+                    actor,
+                    snapshot_id,
+                    request,
+                    defaults=defaults,
+                    restrictions=restrictions,
+                    correlation_id=correlation,
+                )
+                == prepared
+            )
         assert not await snapshots.save(
             actor, project.id, schema, correlation_id=correlation
-        )
-        configurations = PostgreSQLExecutionConfigurations(connection)
-        snapshot_id = SnapshotId(uuid4())
-        assert await configurations.capture(
-            snapshot_id, prepared, actor=actor, correlation_id=correlation
         )
         assert not await configurations.capture(
             snapshot_id, prepared, actor=actor, correlation_id=correlation
