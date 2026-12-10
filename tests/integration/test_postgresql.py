@@ -23,7 +23,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.engine import URL, Connection, ScalarResult, make_url
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -787,6 +787,82 @@ def test_live_postgresql_isolates_concurrent_project_writes() -> None:
                     assert await work.projects.get(losing_write.id) is None
 
     _run_live_engine(scenario)
+
+
+def test_live_research_storage_works_without_migration_privileges() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        runtime_role = "extractflowia_case_role_" + uuid4().hex
+        await connection.execute(text(f'CREATE ROLE "{runtime_role}" NOLOGIN'))
+        await connection.execute(
+            text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{runtime_role}"')
+        )
+        grants = (
+            ("SELECT", "alembic_version, artifact_purges"),
+            ("SELECT, INSERT", "projects, entities, variable_results"),
+            ("SELECT, INSERT, UPDATE", "artifact_records"),
+        )
+        for privileges, tables in grants:
+            await connection.execute(
+                text(f'GRANT {privileges} ON TABLE {tables} TO "{runtime_role}"')
+            )
+        await connection.execute(text(f'SET LOCAL ROLE "{runtime_role}"'))
+
+        head = _migration_head()
+        projects = await PostgreSQLProjectPersistence.open(
+            connection, schema=schema, revision=head
+        )
+        results = await PostgreSQLVariableResultRepository.open(
+            connection, schema=schema, revision=head
+        )
+        artifacts = await PostgreSQLArtifactCatalog.open(
+            connection, schema=schema, revision=head
+        )
+
+        for statement in (
+            "ALTER TABLE projects ADD COLUMN fixture_forbidden INTEGER",
+            "SELECT credential_id FROM credential_versions",
+            "DELETE FROM projects",
+        ):
+            with pytest.raises(ProgrammingError) as rejected:
+                async with connection.begin_nested():
+                    await connection.execute(text(statement))
+            assert isinstance(rejected.value.orig, psycopg.errors.InsufficientPrivilege)
+
+        now = datetime.now(UTC)
+        project = Project(ProjectId(uuid4()), "Least privilege fixture", now, now)
+        entity = Entity(EntityId(uuid4()), project.id, "Fixture", "region", now, now)
+        async with projects.transaction() as work:
+            await work.projects.add(project)
+            await work.entities.add(entity)
+        result = VariableResult(
+            VariableResultId(uuid4()),
+            entity.id,
+            VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            ExecutionId(uuid4()),
+            ObservationContext(),
+            ValueKind.DECIMAL,
+            ResultStatus(Availability.UNKNOWN, ProcessingStatus.COMPLETED),
+        )
+        await results.add(project.id, result)
+        assert await results.get(project.id, result.id) == result
+
+        artifact = ArtifactRecord(
+            ArtifactId(uuid4()),
+            project.id,
+            ArtifactKind.REPORT,
+            "text/plain",
+            "fixture",
+            now,
+        )
+        await artifacts.stage(artifact)
+        reference = ArtifactReference(artifact.id, 0, sha256(b"").hexdigest())
+        assert await artifacts.confirm(project.id, reference)
+        page = await artifacts.inventory(project.id, "fixture", limit=1)
+        assert len(page.items) == 1 and page.items[0].record.reference == reference
+
+    _run_live_case(scenario)
 
 
 def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
