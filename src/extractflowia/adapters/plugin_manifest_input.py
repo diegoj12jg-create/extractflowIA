@@ -1,5 +1,8 @@
 """Load declarative plugins using bounded JSON and YAML readers."""
 
+import json
+from decimal import Decimal
+from io import BytesIO
 from typing import BinaryIO
 from uuid import UUID
 
@@ -11,6 +14,7 @@ from extractflowia.security.yaml_input import InvalidYamlInput, read_yaml_object
 from .variable_definition_input import (
     DefinitionInputFormat,
     decode_variable_definition,
+    encode_variable_definition,
 )
 
 _REQUIRED = {
@@ -86,6 +90,55 @@ def read_plugin_manifest(
         )
     except (ValueError, TypeError):
         raise InvalidPluginManifest("Invalid declarative plugin values") from None
+
+
+def export_plugin_manifest(manifest: PluginManifest) -> bytes:
+    """Export a bounded, reimportable JSON definition with exact numeric bounds."""
+    document: dict[str, ConfigInput] = {
+        "schema_version": 1,
+        "id": str(manifest.reference.id),
+        "version": manifest.reference.version,
+        "name": manifest.name,
+        "description": manifest.description,
+        "category": manifest.category.value,
+        "variables": [encode_variable_definition(item) for item in manifest.variables],
+        "author": manifest.author,
+        "tags": [tag for tag in sorted(manifest.tags)],
+        "compatible_framework_versions": [
+            version for version in sorted(manifest.compatible_framework_versions)
+        ],
+        "dependencies": [
+            {"id": str(reference.id), "version": reference.version}
+            for reference in manifest.dependencies
+        ],
+        "terminology": dict(manifest.terminology),
+    }
+    try:
+        payload = _encode_json(document).encode("utf-8")
+    except (TypeError, ValueError):
+        raise InvalidPluginManifest("Plugin manifest could not be exported") from None
+    read_plugin_manifest(BytesIO(payload), input_format=DefinitionInputFormat.JSON)
+    return payload
+
+
+def _encode_json(value: ConfigInput) -> str:
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Expected a finite JSON number")
+        number = str(value)
+        return number if "." in number or "E" in number else number + "E0"
+    if isinstance(value, list):
+        return "[" + ",".join(_encode_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ",".join(
+                f"{json.dumps(key)}:{_encode_json(item)}"
+                for key, item in sorted(value.items())
+            )
+            + "}"
+        )
+    return json.dumps(value, allow_nan=False)
 
 
 def _text(value: ConfigInput) -> str:

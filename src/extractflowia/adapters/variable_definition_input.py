@@ -106,6 +106,33 @@ def decode_variable_definition(document: ConfigInput) -> VariableDefinition:
         raise InvalidVariableDefinition("Invalid variable definition values") from None
 
 
+def encode_variable_definition(
+    definition: VariableDefinition,
+) -> dict[str, ConfigInput]:
+    """Represent a variable definition in the declarative document format."""
+    return {
+        "id": str(definition.reference.variable_id),
+        "version": definition.reference.version,
+        "name": definition.name,
+        "description": definition.description,
+        "kind": definition.kind.value,
+        "required": definition.required,
+        "category": definition.category,
+        "display_order": definition.display_order,
+        "unit": definition.metadata.unit,
+        "currency": definition.metadata.currency,
+        "precision": definition.metadata.precision,
+        "allowed_values": [value for value in sorted(definition.allowed_values)],
+        "minimum_value": definition.minimum_value,
+        "maximum_value": definition.maximum_value,
+        "extraction_instructions": definition.extraction_instructions,
+        "explanation_required": definition.explanation_required,
+        "dependencies": [
+            str(identifier) for identifier in sorted(definition.dependencies)
+        ],
+    }
+
+
 def _text(value: ConfigInput) -> str:
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise ValueError("Expected text")
