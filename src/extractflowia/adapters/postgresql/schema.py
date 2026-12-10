@@ -391,3 +391,44 @@ extraction_schema_snapshots = Table(
         name="ck_schema_snapshot_integrity",
     ),
 )
+
+
+execution_configurations = Table(
+    "execution_configurations",
+    metadata,
+    Column("project_id", Uuid, primary_key=True),
+    Column("id", Uuid, primary_key=True),
+    Column("schema_integrity_id", Text, nullable=False),
+    Column("profile_id", Uuid, nullable=False),
+    Column("profile_version", Text, nullable=False),
+    Column("limits", JSONB, nullable=False),
+    ForeignKeyConstraint(
+        ["project_id", "schema_integrity_id"],
+        [
+            "extraction_schema_snapshots.project_id",
+            "extraction_schema_snapshots.integrity_id",
+        ],
+        name="fk_execution_configuration_schema",
+    ),
+    CheckConstraint(
+        "jsonb_typeof(limits) = 'array'", name="ck_execution_configuration_limits"
+    ),
+)
+
+execution_configuration_entities = Table(
+    "execution_configuration_entities",
+    metadata,
+    Column("project_id", Uuid, primary_key=True),
+    Column("configuration_id", Uuid, primary_key=True),
+    Column("entity_id", Uuid, primary_key=True),
+    ForeignKeyConstraint(
+        ["project_id", "configuration_id"],
+        ["execution_configurations.project_id", "execution_configurations.id"],
+        name="fk_execution_configuration_entity_snapshot",
+    ),
+    ForeignKeyConstraint(
+        ["project_id", "entity_id"],
+        ["entities.project_id", "entities.id"],
+        name="fk_execution_configuration_entity_project",
+    ),
+)

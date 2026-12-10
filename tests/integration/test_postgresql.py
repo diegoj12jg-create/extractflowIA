@@ -49,6 +49,9 @@ from extractflowia.adapters.postgresql.credentials import (
     PostgreSQLCredentialMetadataStore,
 )
 from extractflowia.adapters.postgresql.entity_groups import PostgreSQLEntityGroups
+from extractflowia.adapters.postgresql.execution_configurations import (
+    PostgreSQLExecutionConfigurations,
+)
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
@@ -179,6 +182,7 @@ from extractflowia.domain.identity import (
     EvidenceId,
     ExecutionId,
     ProjectId,
+    SnapshotId,
     VariableDefinitionRef,
     VariableId,
     VariableResultId,
@@ -1521,6 +1525,38 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert not await snapshots.save(
             actor, project.id, schema, correlation_id=correlation
         )
+        configurations = PostgreSQLExecutionConfigurations(connection)
+        snapshot_id = SnapshotId(uuid4())
+        assert await configurations.capture(
+            snapshot_id, prepared, actor=actor, correlation_id=correlation
+        )
+        assert not await configurations.capture(
+            snapshot_id, prepared, actor=actor, correlation_id=correlation
+        )
+        with pytest.raises(PersistenceConstraintViolation):
+            await configurations.capture(
+                snapshot_id,
+                replace(prepared, profile_version="v2"),
+                actor=actor,
+                correlation_id=correlation,
+            )
+        with pytest.raises(PersistenceUnavailable):
+            await configurations.capture(
+                SnapshotId(uuid4()),
+                replace(prepared, entity_ids=(foreign.id,)),
+                actor=actor,
+                correlation_id=correlation,
+            )
+        capture_events = await connection.scalar(
+            select(func.count())
+            .select_from(security_audit_events)
+            .where(
+                security_audit_events.c.action
+                == SecurityAction.CAPTURE_EXTRACTION_CONFIGURATION.value,
+                security_audit_events.c.correlation_id == correlation,
+            )
+        )
+        assert capture_events == 1
         assert (
             await snapshots.get(
                 actor, project.id, schema.integrity_id, correlation_id=correlation
