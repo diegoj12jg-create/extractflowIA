@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from typing import cast
 from uuid import UUID
 
@@ -29,7 +30,7 @@ from .readiness import (
     TablePrivilege,
     check_postgresql_bind_readiness,
 )
-from .schema import entities, projects
+from .schema import entities, entity_external_identities, projects
 
 _PROJECT_PRIVILEGES = frozenset({TablePrivilege.SELECT, TablePrivilege.INSERT})
 
@@ -54,6 +55,9 @@ class PostgreSQLProjectPersistence:
             (
                 RequiredTableAccess(projects.name, _PROJECT_PRIVILEGES),
                 RequiredTableAccess(entities.name, _PROJECT_PRIVILEGES),
+                RequiredTableAccess(
+                    entity_external_identities.name, frozenset({TablePrivilege.INSERT})
+                ),
             ),
             capabilities=frozenset(
                 {StorageCapability.TRANSACTIONS, StorageCapability.ASYNCHRONOUS_ACCESS}
@@ -130,6 +134,21 @@ class _Entities:
                 ],
             )
         )
+
+        identities = {(item.namespace, item.value) for item in entity.external_ids}
+        if identities:
+            await self._session.execute(
+                insert(entity_external_identities),
+                [
+                    {
+                        "project_id": entity.project_id,
+                        "entity_id": entity.id,
+                        "namespace_digest": sha256(namespace.encode("utf-8")).digest(),
+                        "value_digest": sha256(value.encode("utf-8")).digest(),
+                    }
+                    for namespace, value in sorted(identities)
+                ],
+            )
 
     async def get(self, project_id: ProjectId, entity_id: EntityId) -> Entity | None:
         result = await self._session.execute(

@@ -54,6 +54,28 @@ entities = Table(
 )
 
 
+entity_external_identities = Table(
+    "entity_external_identities",
+    metadata,
+    Column("project_id", Uuid, primary_key=True),
+    Column("namespace_digest", LargeBinary, primary_key=True),
+    Column("value_digest", LargeBinary, primary_key=True),
+    Column("entity_id", Uuid),
+    ForeignKeyConstraint(
+        ["project_id"], ["projects.id"], name="fk_entity_external_identities_project"
+    ),
+    ForeignKeyConstraint(
+        ["project_id", "entity_id"],
+        ["entities.project_id", "entities.id"],
+        name="fk_entity_external_identities_entity",
+    ),
+    CheckConstraint(
+        "octet_length(namespace_digest) = 32 AND octet_length(value_digest) = 32",
+        name="ck_entity_external_identities_digest_length",
+    ),
+)
+
+
 sessions = Table(
     "sessions",
     metadata,

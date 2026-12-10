@@ -21,7 +21,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import func, inspect, select, text, update
+from sqlalchemy import func, insert, inspect, select, text, update
 from sqlalchemy.engine import URL, Connection, ScalarResult, make_url
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
@@ -71,9 +71,13 @@ from extractflowia.adapters.postgresql.roles import PostgreSQLRoleGrantStore
 from extractflowia.adapters.postgresql.schema import (
     artifact_purges,
     artifact_records,
+    entity_external_identities,
     login_attempts,
     role_grants,
     security_audit_events,
+)
+from extractflowia.adapters.postgresql.schema import (
+    entities as entity_table,
 )
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
 from extractflowia.adapters.postgresql.variable_results import (
@@ -799,6 +803,77 @@ def test_live_postgresql_isolates_concurrent_project_writes() -> None:
     _run_live_engine(scenario)
 
 
+def test_live_entity_identity_migration_preserves_legacy_conflicts() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        now = datetime.now(UTC)
+        project = Project(ProjectId(uuid4()), "Legacy fixture", now, now)
+        other = replace(project, id=ProjectId(uuid4()), name="Other fixture")
+        store = PostgreSQLProjectPersistence(connection)
+        async with store.transaction() as work:
+            await work.projects.add(project)
+            await work.projects.add(other)
+
+        identifier = ExternalIdentifier("registry", "é-001")
+        for name in ("First legacy entity", "Second legacy entity"):
+            await connection.execute(
+                insert(entity_table).values(
+                    id=uuid4(),
+                    project_id=project.id,
+                    name=name,
+                    entity_type="region",
+                    created_at=now,
+                    updated_at=now,
+                    aliases=[],
+                    external_ids=[
+                        {"namespace": identifier.namespace, "value": identifier.value}
+                    ],
+                )
+            )
+        await connection.run_sync(_upgrade)
+        assert (
+            await connection.scalar(
+                select(func.count())
+                .select_from(entity_table)
+                .where(entity_table.c.project_id == project.id)
+            )
+            == 2
+        )
+        reserved = await connection.execute(
+            select(entity_external_identities.c.entity_id).where(
+                entity_external_identities.c.project_id == project.id
+            )
+        )
+        assert reserved.all() == [(None,)]
+
+        store = await PostgreSQLProjectPersistence.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        conflict = Entity(
+            EntityId(uuid4()),
+            project.id,
+            "New entity",
+            "region",
+            now,
+            now,
+            external_ids=(identifier,),
+        )
+        with pytest.raises(PersistenceConstraintViolation):
+            async with store.transaction() as work:
+                await work.entities.add(conflict)
+        async with store.transaction() as work:
+            assert await work.entities.get(project.id, conflict.id) is None
+            accepted = replace(conflict, project_id=other.id)
+            await work.entities.add(accepted)
+            assert await work.entities.get(other.id, accepted.id) == accepted
+        with pytest.raises(PersistenceConstraintViolation):
+            async with store.transaction() as work:
+                await work.entities.add(replace(accepted, id=EntityId(uuid4())))
+
+    _run_live_case(scenario, revision="0015")
+
+
 def test_live_research_storage_works_without_migration_privileges() -> None:
     async def scenario(connection: AsyncConnection) -> None:
         schema = await connection.scalar(text("SELECT current_schema()"))
@@ -811,6 +886,7 @@ def test_live_research_storage_works_without_migration_privileges() -> None:
         grants = (
             ("SELECT", "alembic_version, artifact_purges"),
             ("SELECT, INSERT", "projects, entities, variable_results"),
+            ("INSERT", "entity_external_identities"),
             ("SELECT, INSERT, UPDATE", "artifact_records"),
         )
         for privileges, tables in grants:
