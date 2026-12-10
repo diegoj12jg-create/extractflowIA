@@ -7,6 +7,7 @@ from time import monotonic
 from sqlalchemy import Column, MetaData, Table, Text, select, text
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.pool import QueuePool
 
@@ -64,6 +65,7 @@ class ReadinessIssue(StrEnum):
     REVISION_MISMATCH = "revision_mismatch"
     TABLE_UNAVAILABLE = "table_unavailable"
     PRIVILEGE_MISSING = "privilege_missing"
+    POOL_TIMEOUT = "pool_timeout"
     CHECK_FAILED = "check_failed"
 
 
@@ -86,36 +88,45 @@ class PostgreSQLStorageDiagnostic:
     checked_out_connections: int | None
     issue: ReadinessIssue | None = None
     missing_capabilities: frozenset[StorageCapability] = frozenset()
+    attempts: int = 1
 
 
 async def diagnose_postgresql_storage(
-    bind: AsyncEngine | AsyncConnection, requirement: PostgreSQLReadinessRequirement
+    bind: AsyncEngine | AsyncConnection,
+    requirement: PostgreSQLReadinessRequirement,
+    *,
+    retry_pool_timeout: bool = False,
 ) -> PostgreSQLStorageDiagnostic:
-    """Report sanitized readiness and pool diagnostics for one workload."""
+    """Report readiness, optionally retrying one timed-out pool checkout."""
     pool = bind.pool if isinstance(bind, AsyncEngine) else bind.engine.pool
     checked_out = pool.checkedout() if isinstance(pool, QueuePool) else None
     started = monotonic()
-    status = StorageHealthStatus.READY
-    issue = None
-    missing = frozenset[StorageCapability]()
-    try:
-        await check_postgresql_bind_readiness(bind, requirement)
-    except PostgreSQLNotReady as error:
-        issue = error.issue
-        status = (
-            StorageHealthStatus.UNAVAILABLE
-            if issue is ReadinessIssue.CHECK_FAILED
-            else StorageHealthStatus.DEGRADED
+    max_attempts = 2 if retry_pool_timeout and isinstance(bind, AsyncEngine) else 1
+    for attempt in range(1, max_attempts + 1):
+        status = StorageHealthStatus.READY
+        issue = None
+        missing = frozenset[StorageCapability]()
+        try:
+            await check_postgresql_bind_readiness(bind, requirement)
+        except PostgreSQLNotReady as error:
+            issue = error.issue
+            if issue is ReadinessIssue.POOL_TIMEOUT and attempt < max_attempts:
+                continue
+            status = (
+                StorageHealthStatus.UNAVAILABLE
+                if issue in {ReadinessIssue.POOL_TIMEOUT, ReadinessIssue.CHECK_FAILED}
+                else StorageHealthStatus.DEGRADED
+            )
+        except UnsupportedStorageCapabilities as error:
+            status = StorageHealthStatus.DEGRADED
+            missing = error.missing
+        except PersistenceUnavailable:
+            status = StorageHealthStatus.UNAVAILABLE
+            issue = ReadinessIssue.CHECK_FAILED
+        return PostgreSQLStorageDiagnostic(
+            status, monotonic() - started, checked_out, issue, missing, attempt
         )
-    except UnsupportedStorageCapabilities as error:
-        status = StorageHealthStatus.DEGRADED
-        missing = error.missing
-    except PersistenceUnavailable:
-        status = StorageHealthStatus.UNAVAILABLE
-        issue = ReadinessIssue.CHECK_FAILED
-    return PostgreSQLStorageDiagnostic(
-        status, monotonic() - started, checked_out, issue, missing
-    )
+    raise AssertionError("A storage diagnostic requires at least one attempt")
 
 
 _TABLE_ACCESS = text("""
@@ -137,12 +148,11 @@ async def check_postgresql_bind_readiness(
                 await require_postgresql_readiness(connection, requirement)
         else:
             await require_postgresql_readiness(bind, requirement)
+    except PoolTimeout:
+        raise PostgreSQLNotReady(ReadinessIssue.POOL_TIMEOUT) from None
     except SQLAlchemyError:
         # Pool and driver errors can contain connection details.
-        pass
-    else:
-        return
-    raise PostgreSQLNotReady(ReadinessIssue.CHECK_FAILED)
+        raise PostgreSQLNotReady(ReadinessIssue.CHECK_FAILED) from None
 
 
 async def require_postgresql_readiness(

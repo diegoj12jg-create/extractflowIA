@@ -51,6 +51,7 @@ from extractflowia.adapters.postgresql.readiness import (
     RequiredTableAccess,
     StorageHealthStatus,
     TablePrivilege,
+    check_postgresql_bind_readiness,
     diagnose_postgresql_storage,
     require_postgresql_readiness,
 )
@@ -1384,9 +1385,44 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
                         ),
                     )
                 assert diagnostic.status is StorageHealthStatus.UNAVAILABLE
-                assert diagnostic.issue is ReadinessIssue.CHECK_FAILED
+                assert diagnostic.issue is ReadinessIssue.POOL_TIMEOUT
+                assert diagnostic.attempts == 1
                 assert diagnostic.checked_out_connections == 1
                 assert reads == ["FIXTURE_DB"]
+            async with engine.connect() as held:
+                released = asyncio.Event()
+
+                async def release_after_first_timeout() -> None:
+                    await released.wait()
+                    await held.close()
+
+                async def observed_check(
+                    bind: AsyncEngine | AsyncConnection,
+                    requirement: PostgreSQLReadinessRequirement,
+                ) -> None:
+                    try:
+                        await check_postgresql_bind_readiness(bind, requirement)
+                    except PostgreSQLNotReady as error:
+                        if error.issue is ReadinessIssue.POOL_TIMEOUT:
+                            released.set()
+                        raise
+
+                with patch(
+                    "extractflowia.adapters.postgresql.readiness.check_postgresql_bind_readiness",
+                    observed_check,
+                ):
+                    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                        tasks.create_task(release_after_first_timeout())
+                        diagnostic = await diagnose_postgresql_storage(
+                            engine,
+                            PostgreSQLReadinessRequirement(
+                                profile.schema, _migration_head(), ()
+                            ),
+                            retry_pool_timeout=True,
+                        )
+                assert diagnostic.status is StorageHealthStatus.DEGRADED
+                assert diagnostic.issue is ReadinessIssue.TABLE_UNAVAILABLE
+                assert diagnostic.attempts == 2
             async with engine.connect() as recovered:
                 assert (
                     await recovered.scalar(text("SELECT pg_catalog.pg_backend_pid()"))
