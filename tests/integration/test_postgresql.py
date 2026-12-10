@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import func, select, text, update
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
@@ -40,6 +41,14 @@ from extractflowia.adapters.postgresql.login import (
     PostgreSQLLoginStore,
 )
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
+from extractflowia.adapters.postgresql.readiness import (
+    PostgreSQLNotReady,
+    PostgreSQLReadinessRequirement,
+    ReadinessIssue,
+    RequiredTableAccess,
+    TablePrivilege,
+    require_postgresql_readiness,
+)
 from extractflowia.adapters.postgresql.roles import PostgreSQLRoleGrantStore
 from extractflowia.adapters.postgresql.schema import (
     artifact_purges,
@@ -1132,6 +1141,48 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        head = ScriptDirectory.from_config(
+            Config(str(_ROOT / "alembic.ini"))
+        ).get_current_head()
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        assert head is not None
+        read_projects = RequiredTableAccess(
+            "projects", frozenset({TablePrivilege.SELECT})
+        )
+        requirement = PostgreSQLReadinessRequirement(schema, head, (read_projects,))
+        assert (
+            await require_postgresql_readiness(connection, requirement)
+        ).schema == schema
+
+        for invalid, issue in (
+            (replace(requirement, schema="other"), ReadinessIssue.SCHEMA_MISMATCH),
+            (replace(requirement, revision="old"), ReadinessIssue.REVISION_MISMATCH),
+            (
+                replace(requirement, tables=(replace(read_projects, table="absent"),)),
+                ReadinessIssue.TABLE_UNAVAILABLE,
+            ),
+        ):
+            with pytest.raises(PostgreSQLNotReady) as failure:
+                await require_postgresql_readiness(connection, invalid)
+            assert failure.value.issue is issue
+
+        await connection.execute(text("SET LOCAL ROLE pg_read_all_data"))
+        await require_postgresql_readiness(connection, requirement)
+        write_projects = replace(
+            read_projects, privileges=frozenset({TablePrivilege.INSERT})
+        )
+        with pytest.raises(PostgreSQLNotReady) as failure:
+            await require_postgresql_readiness(
+                connection, replace(requirement, tables=(write_projects,))
+            )
+        assert failure.value.issue is ReadinessIssue.PRIVILEGE_MISSING
+
+    _run_live_case(scenario)
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:

@@ -11,7 +11,7 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import TupleRow
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from extractflowia.ports.persistence import PersistenceUnavailable
 from extractflowia.security.credentials import (
@@ -136,25 +136,29 @@ async def check_postgresql_health(engine: AsyncEngine) -> PostgreSQLHealth:
         raise ValueError("This health check requires PostgreSQL")
     try:
         async with engine.connect() as connection:
-            result = await connection.execute(
-                text(
-                    """
-                SELECT CAST(current_setting('server_version_num') AS INTEGER) AS server_version,
-                       current_setting('transaction_read_only') = 'on' AS read_only,
-                       current_schema() AS schema_name,
-                       COALESCE(
-                           (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), FALSE
-                       ) AS tls_active
-                """
-                )
-            )
-            row = result.one()
-            return PostgreSQLHealth(
-                row.server_version, row.read_only, row.tls_active, row.schema_name
-            )
+            return await _read_health(connection)
     except Exception:
         pass
     raise PersistenceUnavailable("PostgreSQL health could not be established")
+
+
+async def _read_health(connection: AsyncConnection) -> PostgreSQLHealth:
+    result = await connection.execute(
+        text(
+            """
+        SELECT CAST(pg_catalog.current_setting('server_version_num') AS INTEGER) AS server_version,
+               pg_catalog.current_setting('transaction_read_only') = 'on' AS read_only,
+               pg_catalog.current_schema() AS schema_name,
+               COALESCE(
+                   (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()), FALSE
+               ) AS tls_active
+        """
+        )
+    )
+    row = result.one()
+    return PostgreSQLHealth(
+        row.server_version, row.read_only, row.tls_active, row.schema_name
+    )
 
 
 class _ConnectionOptions(TypedDict):
