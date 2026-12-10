@@ -615,6 +615,52 @@ def test_live_postgresql_transactions(
     _run_live_case(case)
 
 
+def test_live_postgresql_rolls_back_timed_out_project_transaction() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        store = await PostgreSQLProjectPersistence.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        existing = Project(ProjectId(uuid4()), "Existing fixture project", now, now)
+        interrupted = Project(
+            ProjectId(uuid4()), "Interrupted fixture project", now, now
+        )
+        entity = Entity(
+            EntityId(uuid4()), interrupted.id, "Fixture", "region", now, now
+        )
+        async with store.transaction() as work:
+            await work.projects.add(existing)
+
+        with pytest.raises(PersistenceUnavailable) as failure:
+            async with store.transaction() as work:
+                await work.projects.add(interrupted)
+                await work.entities.add(entity)
+                original = await connection.scalar(text("SHOW statement_timeout"))
+                await connection.execute(
+                    text(
+                        "SELECT pg_catalog.set_config('statement_timeout', '25ms', true)"
+                    )
+                )
+                await connection.execute(text("SELECT pg_catalog.pg_sleep(0.25)"))
+        assert str(failure.value) == "PostgreSQL transaction could not complete"
+        assert failure.value.__cause__ is None and failure.value.__suppress_context__
+        assert await connection.scalar(text("SHOW statement_timeout")) == original
+
+        async with store.transaction() as work:
+            assert await work.projects.get(existing.id) == existing
+            assert await work.projects.get(interrupted.id) is None
+            assert await work.entities.get(interrupted.id, entity.id) is None
+            await work.projects.add(interrupted)
+            await work.entities.add(entity)
+        async with store.transaction() as work:
+            assert await work.projects.get(interrupted.id) == interrupted
+            assert await work.entities.get(interrupted.id, entity.id) == entity
+
+    _run_live_case(scenario)
+
+
 def test_live_postgresql_artifact_registration(tmp_path: Path) -> None:
     _run_live_case(partial(_artifact_roundtrip, directory=tmp_path))
 

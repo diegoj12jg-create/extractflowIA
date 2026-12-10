@@ -76,7 +76,7 @@ class PostgreSQLProjectPersistence:
             error = PersistenceUnavailable("PostgreSQL transaction could not complete")
         else:
             return
-        raise error
+        raise error from None
 
 
 class _Projects:
