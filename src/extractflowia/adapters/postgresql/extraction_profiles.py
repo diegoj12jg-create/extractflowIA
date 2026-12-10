@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import RowMapping, select
+from sqlalchemy import RowMapping, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -12,8 +12,11 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 
-from extractflowia.domain.extraction_profiles import ExtractionProfile
-from extractflowia.domain.identity import VariableId
+from extractflowia.domain.extraction_profiles import (
+    ExtractionProfile,
+    ExtractionProfileReference,
+)
+from extractflowia.domain.identity import ProjectId, VariableId
 from extractflowia.domain.plugins import PluginReference
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
@@ -21,7 +24,7 @@ from extractflowia.ports.persistence import (
 )
 from extractflowia.security.audit import SecurityAuditEvent
 
-from .schema import extraction_profiles
+from .schema import extraction_profiles, project_profile_defaults, projects
 from .security import security_audit_insert
 
 
@@ -79,6 +82,83 @@ class PostgreSQLExtractionProfiles:
             raise PersistenceUnavailable(
                 "Extraction profile could not be read"
             ) from None
+
+    async def get_default(
+        self, project_id: ProjectId
+    ) -> ExtractionProfileReference | None:
+        try:
+            async with self._sessions.begin() as session:
+                return await _get_default(session, project_id)
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Project profile default could not be read"
+            ) from None
+
+    async def set_default(
+        self,
+        project_id: ProjectId,
+        reference: ExtractionProfileReference,
+        *,
+        expected: ExtractionProfileReference | None,
+        event: SecurityAuditEvent,
+    ) -> bool:
+        columns = project_profile_defaults.c
+        try:
+            async with self._sessions.begin() as session:
+                project = await session.scalar(
+                    select(projects.c.id)
+                    .where(projects.c.id == project_id)
+                    .with_for_update()
+                )
+                if project is None:
+                    raise PersistenceConstraintViolation("The project is unavailable")
+                current = await _get_default(session, project_id)
+                if current == reference:
+                    return False
+                if current != expected:
+                    raise PersistenceConstraintViolation(
+                        "Project profile default changed"
+                    )
+                values = {
+                    "profile_id": reference.id,
+                    "profile_version": reference.version,
+                }
+                if current is None:
+                    await session.execute(
+                        insert(project_profile_defaults).values(
+                            project_id=project_id, **values
+                        )
+                    )
+                else:
+                    await session.execute(
+                        update(project_profile_defaults)
+                        .where(columns.project_id == project_id)
+                        .values(**values)
+                    )
+                await session.execute(security_audit_insert(event))
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Project profile default could not be saved"
+            ) from None
+
+
+async def _get_default(
+    session: AsyncSession, project_id: ProjectId
+) -> ExtractionProfileReference | None:
+    columns = project_profile_defaults.c
+    row = (
+        await session.execute(
+            select(columns.profile_id, columns.profile_version).where(
+                columns.project_id == project_id
+            )
+        )
+    ).one_or_none()
+    return (
+        ExtractionProfileReference(row.profile_id, row.profile_version)
+        if row is not None
+        else None
+    )
 
 
 async def _get(

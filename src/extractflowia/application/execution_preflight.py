@@ -36,6 +36,7 @@ from .configuration_limits import (
 )
 from .extraction_profiles import ExtractionProfiles
 from .plugin_catalog import AvailablePluginCatalog
+from .profile_defaults import ProjectProfileDefaults
 from .schema_compiler import UnifiedSchema, compile_schema
 
 PREPARE_EXTRACTION = Permission("extraction", "prepare")
@@ -72,6 +73,7 @@ class ExecutionPreflight:
         audit: SecurityAuditStore,
         plugins: AvailablePluginCatalog,
         profiles: ExtractionProfiles,
+        profile_defaults: ProjectProfileDefaults,
         *,
         framework_version: str,
     ) -> None:
@@ -82,6 +84,7 @@ class ExecutionPreflight:
         self._audit = audit
         self._plugins = plugins
         self._profiles = profiles
+        self._profile_defaults = profile_defaults
         self._framework_version = framework_version
 
     async def prepare(
@@ -89,7 +92,7 @@ class ExecutionPreflight:
         actor: Principal,
         project_id: ProjectId,
         entity_ids: frozenset[EntityId],
-        profile_reference: ExtractionProfileReference,
+        profile_reference: ExtractionProfileReference | None,
         selection: ExecutionSelection,
         *,
         defaults: Mapping[ConfigurationLayer, ExecutionLimits],
@@ -105,6 +108,12 @@ class ExecutionPreflight:
         limits = resolve_execution_limits(defaults, restrictions)
         if any(limit.value is None for limit in limits):
             raise ExtractionPreflightError(PreflightIssue.LIMIT_UNSET)
+        if profile_reference is None:
+            profile_reference = await self._profile_defaults.get(
+                actor, project_id, correlation_id=correlation_id
+            )
+            if profile_reference is None:
+                raise ExtractionPreflightError(PreflightIssue.PROFILE_UNAVAILABLE)
         profile = await self._profiles.get(
             actor,
             profile_reference.id,

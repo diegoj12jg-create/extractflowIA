@@ -35,6 +35,8 @@ class SecurityAction(StrEnum):
     READ_EXTRACTION_PROFILE = "read_extraction_profile"
     REVISE_EXTRACTION_PROFILE = "revise_extraction_profile"
     DUPLICATE_EXTRACTION_PROFILE = "duplicate_extraction_profile"
+    SET_DEFAULT_EXTRACTION_PROFILE = "set_default_extraction_profile"
+    READ_DEFAULT_EXTRACTION_PROFILE = "read_default_extraction_profile"
     REGISTER_PLUGIN = "register_plugin"
     REVISE_PLUGIN = "revise_plugin"
     DUPLICATE_PLUGIN = "duplicate_plugin"

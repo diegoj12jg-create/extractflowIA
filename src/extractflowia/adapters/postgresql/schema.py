@@ -478,3 +478,17 @@ extraction_profiles = Table(
         name="ck_extraction_profiles_selection",
     ),
 )
+
+
+project_profile_defaults = Table(
+    "project_profile_defaults",
+    metadata,
+    Column("project_id", Uuid, ForeignKey("projects.id"), primary_key=True),
+    Column("profile_id", Uuid, nullable=False),
+    Column("profile_version", Text, nullable=False),
+    ForeignKeyConstraint(
+        ["profile_id", "profile_version"],
+        ["extraction_profiles.id", "extraction_profiles.version"],
+        name="fk_project_profile_default_version",
+    ),
+)

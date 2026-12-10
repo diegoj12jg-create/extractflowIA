@@ -197,6 +197,11 @@ from extractflowia.application.plugin_resolution import (
     PluginResolutionIssue,
     resolve_plugins,
 )
+from extractflowia.application.profile_defaults import (
+    READ_DEFAULT_EXTRACTION_PROFILE,
+    SET_DEFAULT_EXTRACTION_PROFILE,
+    ProjectProfileDefaults,
+)
 from extractflowia.application.projects import (
     CREATE_PROJECT,
     UPDATE_PROJECT,
@@ -1935,6 +1940,8 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             frozenset(
                 {
                     SAVE_SCHEMA_SNAPSHOT,
+                    READ_DEFAULT_EXTRACTION_PROFILE,
+                    SET_DEFAULT_EXTRACTION_PROFILE,
                     READ_SCHEMA_SNAPSHOT,
                     PREPARE_EXTRACTION,
                     CAPTURE_EXTRACTION_CONFIGURATION,
@@ -2000,9 +2007,10 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         profile = ExtractionProfile(
             uuid4(), "v1", "Fixture", "Fixture profile", frozenset({plugin.reference})
         )
+        profile_store = PostgreSQLExtractionProfiles(connection)
         profiles = ExtractionProfiles(
             AuthorizationService((plugin_role,), grants),
-            PostgreSQLExtractionProfiles(connection),
+            profile_store,
             audit,
         )
         assert await profiles.save(actor, profile, correlation_id=uuid4())
@@ -2025,12 +2033,82 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             )
             == schema
         )
+        profile_defaults = ProjectProfileDefaults(
+            AuthorizationService((role,), grants), profile_store, audit, compatibility
+        )
+        default_correlation = uuid4()
+        newer_reference = replace(profile_reference, version="v2")
+        assert (
+            await profile_defaults.get(
+                actor, project.id, correlation_id=default_correlation
+            )
+            is None
+        )
+        with pytest.raises(AuthorizationDenied):
+            await profile_defaults.set(
+                actor,
+                other.id,
+                newer_reference,
+                expected=None,
+                correlation_id=default_correlation,
+            )
+        assert await profile_store.get_default(other.id) is None
+        assert await profile_defaults.set(
+            actor,
+            project.id,
+            newer_reference,
+            expected=None,
+            correlation_id=default_correlation,
+        )
+        with pytest.raises(PersistenceConstraintViolation, match="default changed"):
+            await profile_defaults.set(
+                actor,
+                project.id,
+                profile_reference,
+                expected=None,
+                correlation_id=default_correlation,
+            )
+        assert await profile_defaults.set(
+            actor,
+            project.id,
+            profile_reference,
+            expected=newer_reference,
+            correlation_id=default_correlation,
+        )
+        assert not await profile_defaults.set(
+            actor,
+            project.id,
+            profile_reference,
+            expected=newer_reference,
+            correlation_id=default_correlation,
+        )
+        assert (
+            await profile_defaults.get(
+                actor, project.id, correlation_id=default_correlation
+            )
+            == profile_reference
+        )
+        default_events = await connection.execute(
+            select(security_audit_events.c.outcome).where(
+                security_audit_events.c.action
+                == SecurityAction.SET_DEFAULT_EXTRACTION_PROFILE.value,
+                security_audit_events.c.correlation_id == default_correlation,
+            )
+        )
+        assert sorted(default_events.scalars()) == sorted(
+            [
+                AuditOutcome.DENIED,
+                AuditOutcome.APPROVED,
+                AuditOutcome.APPROVED,
+            ]
+        )
         preflight = ExecutionPreflight(
             AuthorizationService((role,), grants),
             persistence,
             audit,
             plugin_store,
             profiles,
+            profile_defaults,
             framework_version="v1",
         )
         defaults = {ConfigurationLayer.SYSTEM: ExecutionLimits(1000, 2, 100)}
@@ -2135,12 +2213,12 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert refused_selection.value.issue is PreflightIssue.ENTITY_UNAVAILABLE
         assert await store.get(project.id, schema.integrity_id) is None
         assert await configurations.get(project.id, snapshot_id) is None
-        for _ in range(2):
+        for selected_request in (request, replace(request, profile=None)):
             assert (
                 await preparation.capture(
                     actor,
                     snapshot_id,
-                    request,
+                    selected_request,
                     defaults=defaults,
                     restrictions=restrictions,
                     correlation_id=correlation,

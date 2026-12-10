@@ -48,7 +48,7 @@ class ExecutionConfigurationWriter(Protocol):
 class PreparationRequest:
     project_id: ProjectId
     entity_ids: frozenset[EntityId]
-    profile: ExtractionProfileReference
+    profile: ExtractionProfileReference | None
     selection: ExecutionSelection
 
 
