@@ -162,6 +162,8 @@ from extractflowia.application.execution_preflight import (
     ExecutionPreflight,
     ExtractionPreflightError,
     PreflightIssue,
+    PreflightReadinessIssue,
+    PreflightSeverity,
 )
 from extractflowia.application.execution_preparation import (
     CAPTURE_EXTRACTION_CONFIGURATION,
@@ -2181,6 +2183,45 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert prepared.schema == schema and prepared.entity_ids == (entity.id,)
         assert prepared.profile_version == profile.version
         assert [limit.value for limit in prepared.limits] == [1000, 2, 100]
+        report = await preflight.assess(
+            actor,
+            project.id,
+            frozenset({entity.id}),
+            profile_reference,
+            execution_selection,
+            defaults=defaults,
+            restrictions=restrictions,
+            correlation_id=correlation,
+        )
+        assert report.prepared == prepared
+        assert [(item.severity, item.issue) for item in report.diagnostics] == [
+            (
+                PreflightSeverity.INFORMATION,
+                PreflightReadinessIssue.LOCAL_VALIDATION_PASSED,
+            ),
+            (
+                PreflightSeverity.WARNING,
+                PreflightReadinessIssue.EXTERNAL_CHECKS_PENDING,
+            ),
+        ]
+        blocked = await preflight.assess(
+            actor,
+            project.id,
+            frozenset({entity.id}),
+            profile_reference,
+            execution_selection,
+            defaults=defaults,
+            restrictions={LimitAuthority.PROJECT: ExecutionLimits(500, 2, 100)},
+            correlation_id=correlation,
+        )
+        assert blocked.prepared is None
+        assert len(blocked.diagnostics) == 1
+        diagnostic = blocked.diagnostics[0]
+        assert (diagnostic.severity, diagnostic.issue) == (
+            PreflightSeverity.BLOCKING,
+            PreflightReadinessIssue.LIMIT_EXCEEDED,
+        )
+        assert diagnostic.limit is prepared.limits[0].field
         configurations = PostgreSQLExecutionConfigurations(connection)
         snapshot_id = SnapshotId(uuid4())
         preparation = ExecutionPreparation(
@@ -2333,6 +2374,19 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
                 actor, profile_reference, correlation_id=correlation
             )
         assert incompatible_profile.value.issue is PluginResolutionIssue.MISSING_PLUGIN
+        unavailable = await preflight.assess(
+            actor,
+            project.id,
+            frozenset({entity.id}),
+            profile_reference,
+            execution_selection,
+            defaults=defaults,
+            restrictions=restrictions,
+            correlation_id=correlation,
+        )
+        assert unavailable.prepared is None
+        assert unavailable.diagnostics[0].issue is PluginResolutionIssue.MISSING_PLUGIN
+        assert unavailable.diagnostics[0].severity is PreflightSeverity.BLOCKING
         unavailable_snapshot = SnapshotId(uuid4())
         with pytest.raises(PluginResolutionError) as missing_dependency:
             await preparation.capture(
