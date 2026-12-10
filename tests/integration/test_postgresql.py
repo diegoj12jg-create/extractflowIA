@@ -1,6 +1,7 @@
 """Opt-in round trip against a dedicated loopback PostgreSQL test database."""
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -36,7 +37,6 @@ from extractflowia.adapters.postgresql.artifact_retention import (
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
 from extractflowia.adapters.postgresql.audit import PostgreSQLSecurityAuditReader
 from extractflowia.adapters.postgresql.connection import (
-    PostgreSQLConnectionProfile,
     PostgreSQLTransport,
     check_postgresql_health,
     create_postgresql_engine,
@@ -47,6 +47,10 @@ from extractflowia.adapters.postgresql.credentials import (
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
+)
+from extractflowia.adapters.postgresql.profile_input import (
+    ProfileInputFormat,
+    read_postgresql_profile,
 )
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
 from extractflowia.adapters.postgresql.readiness import (
@@ -1715,17 +1719,29 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
 
     profile_id = uuid4()
     reference = CredentialReference(CredentialId(uuid4()), 1)
-    profile = PostgreSQLConnectionProfile(
-        profile_id,
-        "Fixture",
-        url.host,
-        url.port or 5432,
-        url.database,
-        url.username,
-        reference,
-        transport=PostgreSQLTransport.LOCAL_LOOPBACK,
-        connection_timeout_seconds=2,
-        max_connections=1,
+    profile = read_postgresql_profile(
+        BytesIO(
+            json.dumps(
+                {
+                    "version": 1,
+                    "id": str(profile_id),
+                    "name": "Fixture",
+                    "host": url.host,
+                    "port": url.port or 5432,
+                    "database": url.database,
+                    "username": url.username,
+                    "credential": {
+                        "id": str(reference.id),
+                        "version": reference.version,
+                    },
+                    "transport": PostgreSQLTransport.LOCAL_LOOPBACK.value,
+                    "connection_timeout_seconds": 2,
+                    "max_connections": 1,
+                }
+            ).encode()
+        ),
+        input_format=ProfileInputFormat.JSON,
+        allow_local_loopback=True,
     )
     locator = SecretLocator(ENVIRONMENT_PROVIDER, "database-fixture")
     metadata = CredentialMetadata(
