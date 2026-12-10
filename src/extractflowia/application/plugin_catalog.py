@@ -56,6 +56,13 @@ class PluginCatalogAdministration:
         self._audit = audit
         self._framework_version = framework_version
 
+    async def authorize_registration(
+        self, actor: Principal, *, correlation_id: UUID
+    ) -> None:
+        await self._authorize(
+            actor, None, REGISTER_PLUGIN, SecurityAction.REGISTER_PLUGIN, correlation_id
+        )
+
     async def register(
         self, actor: Principal, manifest: PluginManifest, *, correlation_id: UUID
     ) -> bool:
@@ -97,7 +104,7 @@ class PluginCatalogAdministration:
     async def _authorize(
         self,
         actor: Principal,
-        reference: PluginReference,
+        reference: PluginReference | None,
         permission: Permission,
         action: SecurityAction,
         correlation_id: UUID,
@@ -117,7 +124,7 @@ class PluginCatalogAdministration:
             outcome,
             correlation_id,
             actor,
-            reference.id,
+            reference.id if reference is not None else None,
         )
         if outcome is AuditOutcome.APPROVED:
             return event

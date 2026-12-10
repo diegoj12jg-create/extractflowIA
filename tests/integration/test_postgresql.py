@@ -33,6 +33,8 @@ from extractflowia.adapters.environment_secrets import (
     EnvironmentSecretProvider,
 )
 from extractflowia.adapters.local_artifacts import LocalArtifactStore
+from extractflowia.adapters.plugin_directory import LocalPluginDirectories
+from extractflowia.adapters.plugin_manifest_input import export_plugin_manifest
 from extractflowia.adapters.postgresql.artifact_retention import (
     PostgreSQLArtifactRetention,
 )
@@ -164,6 +166,11 @@ from extractflowia.application.plugin_catalog import (
     DEACTIVATE_PLUGIN,
     REGISTER_PLUGIN,
     PluginCatalogAdministration,
+)
+from extractflowia.application.plugin_discovery import (
+    PluginDiscovery,
+    PluginDiscoveryOutcome,
+    PluginDiscoveryUnavailable,
 )
 from extractflowia.application.plugin_resolution import (
     PluginResolutionError,
@@ -1454,7 +1461,9 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
     _run_live_case(scenario)
 
 
-def test_live_plugin_versions_preserve_history_and_audit_availability() -> None:
+def test_live_plugin_versions_preserve_history_and_audit_availability(
+    tmp_path: Path,
+) -> None:
     async def scenario(connection: AsyncConnection) -> None:
         store = PostgreSQLPluginCatalog(connection)
         audit = PostgreSQLSecurityStore(connection)
@@ -1544,6 +1553,47 @@ def test_live_plugin_versions_preserve_history_and_audit_availability() -> None:
                 (SecurityAction.DEACTIVATE_PLUGIN, AuditOutcome.APPROVED),
             ]
         )
+
+        directory = tmp_path / "plugins"
+        directory.mkdir()
+        discovered = replace(
+            plugin, reference=PluginReference(plugin.reference.id, "v2")
+        )
+        conflicting = replace(
+            plugin, reference=PluginReference(plugin.reference.id, "v3")
+        )
+        (directory / "a.json").write_bytes(export_plugin_manifest(discovered))
+        (directory / "b.yaml").write_bytes(b"schema_version: [")
+        (directory / "c.json").symlink_to(directory / "a.json")
+        (directory / "d.json").write_bytes(export_plugin_manifest(conflicting))
+        (directory / "e.json").write_bytes(
+            export_plugin_manifest(replace(conflicting, name="Conflicting"))
+        )
+        bounded = PluginDiscovery(
+            LocalPluginDirectories((directory,), max_entries=4), catalog
+        )
+        with pytest.raises(AuthorizationDenied):
+            await bounded.discover(denied, correlation_id=uuid4())
+        with pytest.raises(PluginDiscoveryUnavailable, match="entry limit"):
+            await bounded.discover(actor, correlation_id=uuid4())
+        assert await store.get(discovered.reference) is None
+
+        discovery = PluginDiscovery(LocalPluginDirectories((directory,)), catalog)
+        result = await discovery.discover(actor, correlation_id=uuid4())
+        assert [item.outcome for item in result] == [
+            PluginDiscoveryOutcome.REGISTERED,
+            PluginDiscoveryOutcome.INVALID,
+            PluginDiscoveryOutcome.INVALID,
+            PluginDiscoveryOutcome.CONFLICT,
+            PluginDiscoveryOutcome.CONFLICT,
+        ]
+        assert result[0].reference == discovered.reference
+        assert await store.get(discovered.reference) == discovered
+        assert await store.get(conflicting.reference) is None
+        assert await store.available() == (dependency,)
+        retried = await discovery.discover(actor, correlation_id=uuid4())
+        assert retried[0].outcome is PluginDiscoveryOutcome.EXISTING
+        assert retried[1:] == result[1:]
 
     _run_live_case(scenario)
 
