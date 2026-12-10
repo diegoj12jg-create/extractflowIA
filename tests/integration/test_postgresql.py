@@ -120,6 +120,7 @@ from extractflowia.application.credentials import (
 from extractflowia.application.entity_groups import (
     CREATE_ENTITY_GROUP,
     READ_ENTITY_GROUP,
+    UPDATE_ENTITY_GROUP,
     EntityGroupAdministration,
 )
 from extractflowia.application.entity_import import (
@@ -1130,13 +1131,14 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
         schema = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(schema, str)
         store = await PostgreSQLEntityGroups.open(
-            connection, schema=schema, revision=_migration_head()
+            connection, schema=schema, revision=_migration_head(), editing=True
         )
         audit = PostgreSQLSecurityStore(connection)
         grants = PostgreSQLRoleGrantStore(connection)
         actor = Principal(uuid4(), PrincipalKind.USER)
         role = Role(
-            "entity-group-fixture", frozenset({CREATE_ENTITY_GROUP, READ_ENTITY_GROUP})
+            "entity-group-fixture",
+            frozenset({CREATE_ENTITY_GROUP, READ_ENTITY_GROUP, UPDATE_ENTITY_GROUP}),
         )
         assert await grants.grant(
             RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
@@ -1175,6 +1177,35 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
             await operations.create(
                 actor, replace(group, project_id=other.id), correlation_id=correlation
             )
+
+        update_correlation = uuid4()
+        with pytest.raises(PersistenceConstraintViolation):
+            await operations.update(
+                actor,
+                group,
+                replace(group, members=frozenset({foreign_member.id})),
+                correlation_id=update_correlation,
+            )
+        assert await store.get(project.id, group.id) == group
+        edited = replace(group, name="Updated cohort", members=frozenset())
+        assert await operations.update(
+            actor, group, edited, correlation_id=update_correlation
+        )
+        assert not await operations.update(
+            actor, group, edited, correlation_id=update_correlation
+        )
+        assert await store.get(project.id, group.id) == edited
+        update_events = await connection.scalar(
+            select(func.count())
+            .select_from(security_audit_events)
+            .where(
+                security_audit_events.c.correlation_id == update_correlation,
+                security_audit_events.c.action
+                == SecurityAction.UPDATE_ENTITY_GROUP.value,
+                security_audit_events.c.outcome == AuditOutcome.APPROVED.value,
+            )
+        )
+        assert update_events == 1
 
         result = await connection.execute(
             select(

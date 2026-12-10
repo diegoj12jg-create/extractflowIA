@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, insert, select
+from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -46,7 +46,12 @@ class PostgreSQLEntityGroups:
 
     @classmethod
     async def open(
-        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+        cls,
+        bind: AsyncEngine | AsyncConnection,
+        *,
+        schema: str,
+        revision: str,
+        editing: bool = False,
     ) -> "PostgreSQLEntityGroups":
         store = cls(bind)
         access = frozenset({TablePrivilege.SELECT, TablePrivilege.INSERT})
@@ -56,8 +61,14 @@ class PostgreSQLEntityGroups:
                 schema,
                 revision,
                 (
-                    RequiredTableAccess(entity_groups.name, access),
-                    RequiredTableAccess(entity_group_members.name, access),
+                    RequiredTableAccess(
+                        entity_groups.name,
+                        access | {TablePrivilege.UPDATE} if editing else access,
+                    ),
+                    RequiredTableAccess(
+                        entity_group_members.name,
+                        access | {TablePrivilege.DELETE} if editing else access,
+                    ),
                     RequiredTableAccess(
                         security_audit_events.name, frozenset({TablePrivilege.INSERT})
                     ),
@@ -84,40 +95,75 @@ class PostgreSQLEntityGroups:
                     raise PersistenceConstraintViolation(
                         "Entity group identity already exists"
                     )
-                if group.members:
-                    try:
-                        await session.execute(
-                            insert(entity_group_members),
-                            [
-                                {
-                                    "project_id": group.project_id,
-                                    "group_id": group.id,
-                                    "entity_id": member,
-                                }
-                                for member in sorted(group.members)
-                            ],
-                        )
-                    except IntegrityError:
-                        raise PersistenceConstraintViolation(
-                            "An entity group member is outside the project or missing"
-                        ) from None
-                await session.execute(
-                    security_audit_insert(
-                        SecurityAuditEvent(
-                            uuid4(),
-                            datetime.now(UTC),
-                            SecurityAction.CREATE_ENTITY_GROUP,
-                            AuditOutcome.APPROVED,
-                            correlation_id,
-                            actor,
-                            group.id,
-                        )
-                    )
+                await _insert_members(session, group, group.members)
+                await _audit_change(
+                    session,
+                    group.id,
+                    SecurityAction.CREATE_ENTITY_GROUP,
+                    actor,
+                    correlation_id,
                 )
                 return True
         except SQLAlchemyError:
             raise PersistenceUnavailable(
                 "Entity group creation could not complete"
+            ) from None
+
+    async def update(
+        self,
+        expected: EntityGroup,
+        replacement: EntityGroup,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        if (
+            expected.id != replacement.id
+            or expected.project_id != replacement.project_id
+        ):
+            raise ValueError("Group updates must preserve project and identity")
+        if expected == replacement:
+            return False
+        scope = (
+            entity_groups.c.project_id == expected.project_id,
+            entity_groups.c.id == expected.id,
+        )
+        try:
+            async with self._sessions.begin() as session:
+                locked = await session.scalar(
+                    select(entity_groups.c.id).where(*scope).with_for_update()
+                )
+                if (
+                    locked is None
+                    or await _get(session, expected.project_id, expected.id) != expected
+                ):
+                    return False
+                removed = expected.members - replacement.members
+                if removed:
+                    await session.execute(
+                        delete(entity_group_members).where(
+                            entity_group_members.c.project_id == expected.project_id,
+                            entity_group_members.c.group_id == expected.id,
+                            entity_group_members.c.entity_id.in_(removed),
+                        )
+                    )
+                await _insert_members(
+                    session, replacement, replacement.members - expected.members
+                )
+                await session.execute(
+                    update(entity_groups).where(*scope).values(name=replacement.name)
+                )
+                await _audit_change(
+                    session,
+                    replacement.id,
+                    SecurityAction.UPDATE_ENTITY_GROUP,
+                    actor,
+                    correlation_id,
+                )
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Entity group update could not complete"
             ) from None
 
     async def get(
@@ -128,6 +174,51 @@ class PostgreSQLEntityGroups:
                 return await _get(session, project_id, group_id)
         except SQLAlchemyError:
             raise PersistenceUnavailable("Entity group could not be read") from None
+
+
+async def _insert_members(
+    session: AsyncSession, group: EntityGroup, members: frozenset[EntityId]
+) -> None:
+    if not members:
+        return
+    try:
+        await session.execute(
+            insert(entity_group_members),
+            [
+                {
+                    "project_id": group.project_id,
+                    "group_id": group.id,
+                    "entity_id": member,
+                }
+                for member in sorted(members)
+            ],
+        )
+    except IntegrityError:
+        raise PersistenceConstraintViolation(
+            "An entity group member is outside the project or missing"
+        ) from None
+
+
+async def _audit_change(
+    session: AsyncSession,
+    group_id: EntityGroupId,
+    action: SecurityAction,
+    actor: Principal,
+    correlation_id: UUID,
+) -> None:
+    await session.execute(
+        security_audit_insert(
+            SecurityAuditEvent(
+                uuid4(),
+                datetime.now(UTC),
+                action,
+                AuditOutcome.APPROVED,
+                correlation_id,
+                actor,
+                group_id,
+            )
+        )
+    )
 
 
 async def _get(

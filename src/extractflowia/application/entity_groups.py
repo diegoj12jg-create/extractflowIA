@@ -22,6 +22,7 @@ from extractflowia.security.authorization import (
 )
 
 CREATE_ENTITY_GROUP = Permission("entity_group", "create")
+UPDATE_ENTITY_GROUP = Permission("entity_group", "update")
 READ_ENTITY_GROUP = Permission("entity_group", "read")
 
 
@@ -49,6 +50,26 @@ class EntityGroupAdministration:
         )
         return await self._groups.create(
             group, actor=actor, correlation_id=correlation_id
+        )
+
+    async def update(
+        self,
+        actor: Principal,
+        expected: EntityGroup,
+        replacement: EntityGroup,
+        *,
+        correlation_id: UUID,
+    ) -> bool:
+        await self._require(
+            actor,
+            UPDATE_ENTITY_GROUP,
+            expected.project_id,
+            expected.id,
+            SecurityAction.UPDATE_ENTITY_GROUP,
+            correlation_id,
+        )
+        return await self._groups.update(
+            expected, replacement, actor=actor, correlation_id=correlation_id
         )
 
     async def get(

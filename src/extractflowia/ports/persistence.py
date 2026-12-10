@@ -135,6 +135,15 @@ class EntityGroupStore(Protocol):
         self, group: EntityGroup, *, actor: Principal, correlation_id: UUID
     ) -> bool: ...
 
+    async def update(
+        self,
+        expected: EntityGroup,
+        replacement: EntityGroup,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool: ...
+
     async def get(
         self, project_id: ProjectId, group_id: EntityGroupId
     ) -> EntityGroup | None: ...
