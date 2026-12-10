@@ -30,7 +30,18 @@ from extractflowia.security.audit import (
 )
 from extractflowia.security.authorization import Principal
 
-from .schema import artifact_holds, artifact_purges, artifact_records
+from .readiness import (
+    PostgreSQLReadinessRequirement,
+    RequiredTableAccess,
+    TablePrivilege,
+    check_postgresql_bind_readiness,
+)
+from .schema import (
+    artifact_holds,
+    artifact_purges,
+    artifact_records,
+    security_audit_events,
+)
 from .security import security_audit_insert
 
 
@@ -41,6 +52,29 @@ class PostgreSQLArtifactRetention:
         self._sessions = async_sessionmaker(
             bind, close_resets_only=False, join_transaction_mode="create_savepoint"
         )
+
+    @classmethod
+    async def open(
+        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+    ) -> "PostgreSQLArtifactRetention":
+        """Verify storage access for holds, retirement, purge and auditing."""
+        retention = cls(bind)
+        read_update = frozenset({TablePrivilege.SELECT, TablePrivilege.UPDATE})
+        read_insert_update = read_update | {TablePrivilege.INSERT}
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            revision,
+            (
+                RequiredTableAccess(artifact_records.name, read_update),
+                RequiredTableAccess(artifact_holds.name, read_insert_update),
+                RequiredTableAccess(artifact_purges.name, read_insert_update),
+                RequiredTableAccess(
+                    security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                ),
+            ),
+        )
+        await check_postgresql_bind_readiness(bind, requirement)
+        return retention
 
     async def hold(
         self,

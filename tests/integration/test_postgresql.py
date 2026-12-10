@@ -909,7 +909,23 @@ async def _purge_roundtrip(connection: AsyncConnection, *, directory: Path) -> N
     actor = Principal(uuid4(), PrincipalKind.USER)
     stranger = Principal(uuid4(), PrincipalKind.USER)
     audit = PostgreSQLSecurityStore(connection)
-    retention = PostgreSQLArtifactRetention(connection)
+    schema = await connection.scalar(text("SELECT current_schema()"))
+    assert isinstance(schema, str)
+    head = _migration_head()
+    with pytest.raises(PostgreSQLNotReady) as failure:
+        async with connection.begin_nested():
+            await connection.execute(
+                text(
+                    "ALTER TABLE security_audit_events RENAME TO fixture_unavailable_audit"
+                )
+            )
+            await PostgreSQLArtifactRetention.open(
+                connection, schema=schema, revision=head
+            )
+    assert failure.value.issue is ReadinessIssue.TABLE_UNAVAILABLE
+    retention = await PostgreSQLArtifactRetention.open(
+        connection, schema=schema, revision=head
+    )
     grants = PostgreSQLRoleGrantStore(connection)
     role = Role("fixture-purge-role", frozenset({PURGE_ARTIFACT, RETIRE_ARTIFACT}))
     assert await grants.grant(
