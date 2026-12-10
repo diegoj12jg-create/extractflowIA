@@ -34,6 +34,13 @@ class CredentialReference:
 
 
 @dataclass(frozen=True, slots=True)
+class ActiveCredentialReference:
+    """Resolve the active version of this credential for each new use."""
+
+    id: CredentialId
+
+
+@dataclass(frozen=True, slots=True)
 class SecretLocator:
     provider: str
     key: str

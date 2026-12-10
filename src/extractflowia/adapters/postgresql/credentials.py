@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy import RowMapping, Select, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 from sqlalchemy.sql.dml import Insert, Update
@@ -20,6 +20,7 @@ from extractflowia.security.audit import (
 from extractflowia.security.authorization import Principal
 from extractflowia.security.credentials import (
     CredentialCategory,
+    CredentialId,
     CredentialMetadata,
     CredentialReference,
     CredentialStatus,
@@ -74,28 +75,41 @@ class PostgreSQLCredentialMetadataStore:
         return store
 
     async def get(self, reference: CredentialReference) -> CredentialMetadata | None:
+        columns = credential_versions.c
+        return await self._read(
+            select(credential_versions).where(
+                columns.credential_id == reference.id,
+                columns.version == reference.version,
+            )
+        )
+
+    async def get_active(
+        self, credential_id: CredentialId
+    ) -> CredentialMetadata | None:
+        """Find the current version, failing closed when more than one is usable."""
+        columns = credential_versions.c
+        return await self._read(
+            select(credential_versions)
+            .where(
+                columns.credential_id == credential_id,
+                columns.status == CredentialStatus.ACTIVE.value,
+                columns.revoked_at.is_(None),
+                or_(
+                    columns.expires_at.is_(None),
+                    columns.expires_at > func.statement_timestamp(),
+                ),
+            )
+            .limit(2)
+        )
+
+    async def _read(
+        self, query: Select[tuple[object, ...]]
+    ) -> CredentialMetadata | None:
         try:
             async with self._sessions.begin() as session:
-                result = await session.execute(
-                    select(credential_versions).where(
-                        credential_versions.c.credential_id == reference.id,
-                        credential_versions.c.version == reference.version,
-                    )
-                )
+                result = await session.execute(query)
                 row = result.mappings().one_or_none()
-                if row is None:
-                    return None
-                return CredentialMetadata(
-                    reference,
-                    CredentialCategory(row["category"]),
-                    row["service_id"],
-                    SecretLocator(row["provider"], row["locator_key"]),
-                    expires_at=row["expires_at"],
-                    revoked_at=row["revoked_at"],
-                    status=CredentialStatus(row["status"]),
-                    registered_at=row["registered_at"],
-                    validated_at=row["validated_at"],
-                )
+                return _metadata(row) if row is not None else None
         except (SQLAlchemyError, ValueError, TypeError):
             raise PersistenceUnavailable(
                 "Credential metadata could not be read"
@@ -332,6 +346,20 @@ class PostgreSQLCredentialMetadataStore:
 
 class _StaleRotation(Exception):
     """Roll back retirement when the staged version changed concurrently."""
+
+
+def _metadata(row: RowMapping) -> CredentialMetadata:
+    return CredentialMetadata(
+        CredentialReference(CredentialId(row["credential_id"]), row["version"]),
+        CredentialCategory(row["category"]),
+        row["service_id"],
+        SecretLocator(row["provider"], row["locator_key"]),
+        expires_at=row["expires_at"],
+        revoked_at=row["revoked_at"],
+        status=CredentialStatus(row["status"]),
+        registered_at=row["registered_at"],
+        validated_at=row["validated_at"],
+    )
 
 
 def _audit(

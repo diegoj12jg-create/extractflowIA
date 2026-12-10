@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from extractflowia.ports.persistence import PersistenceUnavailable
 from extractflowia.security.credentials import (
+    ActiveCredentialReference,
     CredentialCategory,
     CredentialReference,
     SecretAccess,
@@ -41,7 +42,7 @@ class PostgreSQLConnectionProfile:
     port: int
     database: str
     username: str
-    credential: CredentialReference
+    credential: CredentialReference | ActiveCredentialReference
     schema: str = "public"
     transport: PostgreSQLTransport = PostgreSQLTransport.TLS
     root_certificate: Path | None = None
@@ -111,7 +112,10 @@ def create_postgresql_engine(
 
     async def connect() -> psycopg.AsyncConnection[TupleRow]:
         try:
-            secret = await secrets.resolve(profile.credential, access)
+            if isinstance(profile.credential, ActiveCredentialReference):
+                secret = await secrets.resolve_active(profile.credential.id, access)
+            else:
+                secret = await secrets.resolve(profile.credential, access)
             return await psycopg.AsyncConnection.connect(
                 password=secret.reveal().decode("utf-8"), **_connection_options(profile)
             )

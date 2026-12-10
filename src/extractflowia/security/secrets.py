@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Never, Protocol, SupportsIndex
 
 from .credentials import (
+    CredentialId,
     CredentialMetadata,
     CredentialReference,
     SecretAccess,
@@ -49,6 +50,12 @@ class CredentialMetadataReader(Protocol):
     ) -> CredentialMetadata | None: ...
 
 
+class ActiveCredentialMetadataReader(Protocol):
+    async def get_active(
+        self, credential_id: CredentialId
+    ) -> CredentialMetadata | None: ...
+
+
 class SecretAuthorization(Protocol):
     async def allows(
         self, access: SecretAccess, credential: CredentialMetadata
@@ -67,8 +74,11 @@ class SecretManager:
         credentials: CredentialMetadataReader,
         authorization: SecretAuthorization,
         providers: Mapping[str, SecretProvider],
+        *,
+        active_credentials: ActiveCredentialMetadataReader | None = None,
     ) -> None:
         self._credentials = credentials
+        self._active_credentials = active_credentials
         self._authorization = authorization
         self._providers = dict(providers)
 
@@ -81,6 +91,26 @@ class SecretManager:
         if (
             credential is None
             or not self._matches_scope(credential, reference, access)
+            or not credential.allows_new_use_at(datetime.now(UTC))
+        ):
+            raise SecretAccessDenied("Credential access denied")
+        return await self._resolve_authorized(credential, access)
+
+    async def resolve_active(
+        self, credential_id: CredentialId, access: SecretAccess
+    ) -> SecretValue:
+        if access.operation == VALIDATE_CREDENTIAL:
+            raise SecretAccessDenied("Credential access denied")
+        if self._active_credentials is None:
+            raise SecretUnavailable("Active credential lookup unavailable")
+        try:
+            credential = await self._active_credentials.get_active(credential_id)
+        except Exception:
+            raise SecretUnavailable("Active credential metadata unavailable") from None
+        if (
+            credential is None
+            or credential.reference.id != credential_id
+            or not self._matches_scope(credential, credential.reference, access)
             or not credential.allows_new_use_at(datetime.now(UTC))
         ):
             raise SecretAccessDenied("Credential access denied")

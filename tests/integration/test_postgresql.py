@@ -165,6 +165,7 @@ from extractflowia.security.authorization import (
     ScopeKind,
 )
 from extractflowia.security.credentials import (
+    ActiveCredentialReference,
     CredentialCategory,
     CredentialId,
     CredentialMetadata,
@@ -892,6 +893,26 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
         )
         assert await store.get(active.reference) == active.revoke(case_time)
         assert await store.get(proposed.reference) == proposed.activate(case_time)
+        assert await store.get_active(staged.reference.id) == proposed.activate(
+            case_time
+        )
+        async with connection.begin_nested() as duplicate_case:
+            another = replace(
+                candidate, reference=replace(candidate.reference, version=4)
+            )
+            await store.stage(another, actor=actor, correlation_id=correlation)
+            assert await store.record_validation(
+                another, now, actor=actor, correlation_id=correlation
+            )
+            assert await store.activate(
+                another.record_validation(now),
+                now,
+                actor=actor,
+                correlation_id=correlation,
+            )
+            with pytest.raises(PersistenceUnavailable, match="could not be read"):
+                await store.get_active(staged.reference.id)
+            await duplicate_case.rollback()
 
         actions: ScalarResult[str] = await connection.scalars(
             select(security_audit_events.c.action).where(
@@ -1600,27 +1621,42 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
         "fixture-service", "connect", CredentialCategory.DATABASE, str(profile_id)
     )
     reads: list[str] = []
+    current = metadata
+    replacement = replace(metadata, reference=replace(reference, version=2))
 
     class Reader:
         async def get(self, key: CredentialReference) -> CredentialMetadata | None:
             return metadata if key == reference else None
 
+        async def get_active(
+            self, credential_id: CredentialId
+        ) -> CredentialMetadata | None:
+            return current if credential_id == reference.id else None
+
     class Policy:
         async def allows(
             self, request: SecretAccess, candidate: CredentialMetadata
         ) -> bool:
-            return request == access and candidate == metadata
+            return request == access and candidate in (metadata, replacement)
 
     def read_secret(name: str) -> str | None:
         reads.append(name)
         return password
 
     provider = EnvironmentSecretProvider(
-        {("database-fixture", 1): "FIXTURE_DB"}, read_secret
+        {
+            ("database-fixture", 1): "FIXTURE_DB",
+            ("database-fixture", 2): "FIXTURE_DB_REPLACEMENT",
+        },
+        read_secret,
     )
-    secrets = SecretManager(Reader(), Policy(), {ENVIRONMENT_PROVIDER: provider})
+    reader = Reader()
+    secrets = SecretManager(
+        reader, Policy(), {ENVIRONMENT_PROVIDER: provider}, active_credentials=reader
+    )
 
     async def scenario() -> None:
+        nonlocal current
         engine = create_postgresql_engine(profile, secrets, access)
         try:
             assert engine.url.password is None
@@ -1703,6 +1739,23 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
             assert reads == ["FIXTURE_DB", "FIXTURE_DB"]
         finally:
             await engine.dispose()
+
+        rotating = create_postgresql_engine(
+            replace(profile, credential=ActiveCredentialReference(reference.id)),
+            secrets,
+            access,
+        )
+        try:
+            async with rotating.connect() as held:
+                assert reads[-1] == "FIXTURE_DB"
+                current = replacement
+                assert await held.scalar(text("SELECT 1")) == 1
+                assert reads[-1] == "FIXTURE_DB"
+            await rotating.dispose()
+            assert await check_postgresql_health(rotating) == health
+            assert reads[-2:] == ["FIXTURE_DB", "FIXTURE_DB_REPLACEMENT"]
+        finally:
+            await rotating.dispose()
 
     asyncio.run(scenario())
 

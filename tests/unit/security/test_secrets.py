@@ -167,3 +167,23 @@ def test_secret_representation_is_redacted_and_pickle_is_refused() -> None:
     assert str(secret) == repr(secret) == "SecretValue(<redacted>)"
     with pytest.raises(TypeError, match="cannot be serialized"):
         pickle.dumps(secret)
+
+
+def test_active_credential_lookup_cannot_cross_service_scope() -> None:
+    class ActiveReader:
+        async def get_active(self, credential_id: CredentialId) -> CredentialMetadata:
+            assert credential_id == REFERENCE.id
+            return replace(METADATA, service_id="another-service")
+
+    provider = Provider()
+    policy = Authorization()
+    manager = SecretManager(
+        Reader(),
+        policy,
+        {LOCATOR.provider: provider},
+        active_credentials=ActiveReader(),
+    )
+    with pytest.raises(SecretAccessDenied):
+        asyncio.run(manager.resolve_active(REFERENCE.id, ACCESS))
+    assert policy.calls == []
+    assert provider.calls == []
