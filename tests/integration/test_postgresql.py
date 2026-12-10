@@ -93,6 +93,7 @@ from extractflowia.application.credentials import (
     ACTIVATE_CREDENTIAL,
     REGISTER_CREDENTIAL,
     REVOKE_CREDENTIAL,
+    ROTATE_CREDENTIAL,
     VALIDATE_CREDENTIAL_METADATA,
     CredentialAdministration,
 )
@@ -851,6 +852,47 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
         assert await store.get(replacement.reference) == replacement.revoke(now)
         assert await store.get(staged.reference) == active
 
+        case_time = now + timedelta(seconds=1)
+        candidate = replace(
+            active.stage_replacement(
+                SecretLocator(ENVIRONMENT_PROVIDER, "second-attempt"), now
+            ),
+            reference=replace(replacement.reference, version=3),
+        )
+        await store.stage(candidate, actor=actor, correlation_id=correlation)
+        assert await store.record_validation(
+            candidate, now, actor=actor, correlation_id=correlation
+        )
+        stale = candidate.record_validation(now)
+        assert await store.record_validation(
+            stale, case_time, actor=actor, correlation_id=correlation
+        )
+        proposed = candidate.record_validation(case_time)
+        assert not await store.rotate(
+            active, stale, case_time, actor=actor, correlation_id=correlation
+        )
+        assert await store.get(active.reference) == active
+        assert await store.get(proposed.reference) == proposed
+
+        with patch(
+            "extractflowia.adapters.postgresql.credentials.uuid4",
+            return_value=register_event,
+        ):
+            with pytest.raises(PersistenceUnavailable):
+                await store.rotate(
+                    active, proposed, case_time, actor=actor, correlation_id=correlation
+                )
+        assert await store.get(active.reference) == active
+        assert await store.get(proposed.reference) == proposed
+        assert await store.rotate(
+            active, proposed, case_time, actor=actor, correlation_id=correlation
+        )
+        assert not await store.rotate(
+            active, proposed, case_time, actor=actor, correlation_id=correlation
+        )
+        assert await store.get(active.reference) == active.revoke(case_time)
+        assert await store.get(proposed.reference) == proposed.activate(case_time)
+
         actions: ScalarResult[str] = await connection.scalars(
             select(security_audit_events.c.action).where(
                 security_audit_events.c.correlation_id == correlation,
@@ -865,6 +907,10 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
                 SecurityAction.ACTIVATE_CREDENTIAL,
                 SecurityAction.REGISTER_CREDENTIAL,
                 SecurityAction.REVOKE_CREDENTIAL,
+                SecurityAction.REGISTER_CREDENTIAL,
+                SecurityAction.VALIDATE_CREDENTIAL,
+                SecurityAction.VALIDATE_CREDENTIAL,
+                SecurityAction.ROTATE_CREDENTIAL,
             ]
         )
 
@@ -886,6 +932,7 @@ def test_live_credential_administration_checks_each_permission() -> None:
                     VALIDATE_CREDENTIAL_METADATA,
                     ACTIVATE_CREDENTIAL,
                     REVOKE_CREDENTIAL,
+                    ROTATE_CREDENTIAL,
                 }
             ),
         )
@@ -959,6 +1006,13 @@ def test_live_credential_administration_checks_each_permission() -> None:
             await administration.revoke(
                 validator_only, reference, correlation_id=correlation
             )
+        with pytest.raises(AuthorizationDenied):
+            await administration.rotate(
+                validator_only,
+                reference,
+                replace(reference, version=2),
+                correlation_id=correlation,
+            )
         active = await store.get(reference)
         assert active is not None and active.status is CredentialStatus.ACTIVE
         assert await administration.revoke(admin, reference, correlation_id=correlation)
@@ -976,6 +1030,7 @@ def test_live_credential_administration_checks_each_permission() -> None:
                 SecurityAction.REGISTER_CREDENTIAL,
                 SecurityAction.ACTIVATE_CREDENTIAL,
                 SecurityAction.REVOKE_CREDENTIAL,
+                SecurityAction.ROTATE_CREDENTIAL,
             ]
         )
 

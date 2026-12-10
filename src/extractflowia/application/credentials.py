@@ -38,12 +38,14 @@ REGISTER_CREDENTIAL = Permission("credential", "register")
 VALIDATE_CREDENTIAL_METADATA = Permission("credential", "validate")
 ACTIVATE_CREDENTIAL = Permission("credential", "activate")
 REVOKE_CREDENTIAL = Permission("credential", "revoke")
+ROTATE_CREDENTIAL = Permission("credential", "rotate")
 
 _PERMISSIONS = {
     SecurityAction.REGISTER_CREDENTIAL: REGISTER_CREDENTIAL,
     SecurityAction.VALIDATE_CREDENTIAL: VALIDATE_CREDENTIAL_METADATA,
     SecurityAction.ACTIVATE_CREDENTIAL: ACTIVATE_CREDENTIAL,
     SecurityAction.REVOKE_CREDENTIAL: REVOKE_CREDENTIAL,
+    SecurityAction.ROTATE_CREDENTIAL: ROTATE_CREDENTIAL,
 }
 _PLATFORM = AccessScope(ScopeKind.PLATFORM)
 
@@ -74,6 +76,16 @@ class CredentialAdministrationStore(CredentialMetadataReader, Protocol):
     async def revoke(
         self,
         expected: CredentialMetadata,
+        at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool: ...
+
+    async def rotate(
+        self,
+        previous: CredentialMetadata,
+        replacement: CredentialMetadata,
         at: datetime,
         *,
         actor: Principal,
@@ -156,6 +168,30 @@ class CredentialAdministration:
         expected = await self._store.get(reference)
         return expected is not None and await self._store.revoke(
             expected, datetime.now(UTC), actor=actor, correlation_id=correlation_id
+        )
+
+    async def rotate(
+        self,
+        actor: Principal,
+        previous: CredentialReference,
+        replacement: CredentialReference,
+        *,
+        correlation_id: UUID,
+    ) -> bool:
+        """Switch credential versions and retire the previous local version atomically."""
+        await self._require(
+            actor, SecurityAction.ROTATE_CREDENTIAL, previous, correlation_id
+        )
+        current = await self._store.get(previous)
+        staged = await self._store.get(replacement)
+        if current is None or staged is None:
+            return False
+        return await self._store.rotate(
+            current,
+            staged,
+            datetime.now(UTC),
+            actor=actor,
+            correlation_id=correlation_id,
         )
 
     async def _require(

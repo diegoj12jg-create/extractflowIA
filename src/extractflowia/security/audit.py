@@ -17,6 +17,7 @@ class SecurityAction(StrEnum):
     VALIDATE_CREDENTIAL = "validate_credential"
     ACTIVATE_CREDENTIAL = "activate_credential"
     REVOKE_CREDENTIAL = "revoke_credential"
+    ROTATE_CREDENTIAL = "rotate_credential"
     ENABLE_ACCOUNT = "enable_account"
     DISABLE_ACCOUNT = "disable_account"
     GRANT_ROLE = "grant_role"

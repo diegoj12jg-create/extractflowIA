@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
-from sqlalchemy.sql.dml import Insert
+from sqlalchemy.sql.dml import Insert, Update
 
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
@@ -205,6 +205,64 @@ class PostgreSQLCredentialMetadataStore:
             at,
         )
 
+    async def rotate(
+        self,
+        previous: CredentialMetadata,
+        replacement: CredentialMetadata,
+        at: datetime,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        if (
+            previous.reference.id != replacement.reference.id
+            or previous.reference.version >= replacement.reference.version
+            or previous.category is not replacement.category
+            or previous.service_id != replacement.service_id
+        ):
+            raise ValueError(
+                "Credential rotation requires a newer version of the same service credential"
+            )
+        if (
+            previous.status is not CredentialStatus.ACTIVE
+            or previous.revoked_at is not None
+        ):
+            return False
+        active = replacement.activate(at)
+        revoked = previous.revoke(at)
+        try:
+            async with self._sessions.begin() as session:
+                retired = await session.scalar(
+                    self._transition_statement(
+                        previous, revoked, require_unexpired=False
+                    )
+                )
+                if retired is None:
+                    return False
+                activated = await session.scalar(
+                    self._transition_statement(
+                        replacement, active, require_unexpired=True
+                    )
+                )
+                if activated is None:
+                    raise _StaleRotation
+                await session.execute(
+                    _audit(
+                        previous.reference,
+                        SecurityAction.ROTATE_CREDENTIAL,
+                        actor,
+                        correlation_id,
+                        at,
+                    )
+                )
+                return True
+        except _StaleRotation:
+            return False
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Credential rotation could not complete"
+            ) from None
+
     async def _transition(
         self,
         expected: CredentialMetadata,
@@ -214,6 +272,36 @@ class PostgreSQLCredentialMetadataStore:
         correlation_id: UUID,
         at: datetime,
     ) -> bool:
+        statement = self._transition_statement(
+            expected,
+            replacement,
+            require_unexpired=action
+            in {
+                SecurityAction.VALIDATE_CREDENTIAL,
+                SecurityAction.ACTIVATE_CREDENTIAL,
+            },
+        )
+        try:
+            async with self._sessions.begin() as session:
+                changed = await session.scalar(statement)
+                if changed is None:
+                    return False
+                await session.execute(
+                    _audit(expected.reference, action, actor, correlation_id, at)
+                )
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Credential transition could not complete"
+            ) from None
+
+    @staticmethod
+    def _transition_statement(
+        expected: CredentialMetadata,
+        replacement: CredentialMetadata,
+        *,
+        require_unexpired: bool,
+    ) -> Update:
         columns = credential_versions.c
         query = update(credential_versions).where(
             columns.credential_id == expected.reference.id,
@@ -228,35 +316,22 @@ class PostgreSQLCredentialMetadataStore:
             columns.expires_at.is_not_distinct_from(expected.expires_at),
             columns.revoked_at.is_not_distinct_from(expected.revoked_at),
         )
-        if action in {
-            SecurityAction.VALIDATE_CREDENTIAL,
-            SecurityAction.ACTIVATE_CREDENTIAL,
-        }:
+        if require_unexpired:
             query = query.where(
                 or_(
                     columns.expires_at.is_(None),
                     columns.expires_at > func.statement_timestamp(),
                 )
             )
-        try:
-            async with self._sessions.begin() as session:
-                changed = await session.scalar(
-                    query.values(
-                        status=replacement.status.value,
-                        validated_at=replacement.validated_at,
-                        revoked_at=replacement.revoked_at,
-                    ).returning(columns.credential_id)
-                )
-                if changed is None:
-                    return False
-                await session.execute(
-                    _audit(expected.reference, action, actor, correlation_id, at)
-                )
-                return True
-        except SQLAlchemyError:
-            raise PersistenceUnavailable(
-                "Credential transition could not complete"
-            ) from None
+        return query.values(
+            status=replacement.status.value,
+            validated_at=replacement.validated_at,
+            revoked_at=replacement.revoked_at,
+        ).returning(columns.credential_id)
+
+
+class _StaleRotation(Exception):
+    """Roll back retirement when the staged version changed concurrently."""
 
 
 def _audit(
