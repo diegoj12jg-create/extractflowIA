@@ -447,3 +447,18 @@ plugin_versions = Table(
         name="ck_plugin_version_payload_size",
     ),
 )
+
+
+variable_definition_claims = Table(
+    "variable_definition_claims",
+    metadata,
+    Column("variable_id", Uuid, primary_key=True),
+    Column("version", Text, primary_key=True),
+    Column("plugin_id", Uuid, nullable=False),
+    Column("plugin_version", Text, nullable=False),
+    ForeignKeyConstraint(
+        ["plugin_id", "plugin_version"],
+        ["plugin_versions.plugin_id", "plugin_versions.version"],
+        name="fk_variable_definition_claim_plugin",
+    ),
+)

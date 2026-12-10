@@ -1532,6 +1532,14 @@ def test_live_plugin_versions_preserve_history_and_audit_availability(
             )
         assert unresolved.value.issue is PluginResolutionIssue.MISSING_PLUGIN
 
+        conflicting_variable = replace(
+            dependency, variables=(replace(definition, minimum_value=Decimal("0.5")),)
+        )
+        with pytest.raises(PersistenceConstraintViolation, match="Variable version"):
+            await catalog.register(
+                actor, conflicting_variable, correlation_id=correlation
+            )
+        assert await store.get(dependency.reference) is None
         assert await catalog.register(actor, dependency, correlation_id=correlation)
         for entry in (dependency, plugin):
             assert await catalog.set_active(
@@ -1673,6 +1681,57 @@ def test_live_plugin_versions_preserve_history_and_audit_availability(
         )
 
     _run_live_case(scenario)
+
+
+def test_live_variable_claim_migration_preserves_registered_definitions() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        definition = VariableDefinition(
+            VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            "Fixture",
+            "Definition fixture",
+            ValueKind.DECIMAL,
+            minimum_value=Decimal("1E-150000"),
+        )
+        original = PluginManifest(
+            PluginReference(uuid4(), "v1"),
+            "Original",
+            "Original fixture",
+            PluginCategory.DOMAIN,
+            (definition,),
+        )
+        await connection.execute(
+            text(
+                "INSERT INTO plugin_versions (plugin_id, version, payload) VALUES (:id, :version, :payload)"
+            ),
+            {
+                "id": original.reference.id,
+                "version": original.reference.version,
+                "payload": export_plugin_manifest(original),
+            },
+        )
+        await connection.run_sync(_upgrade, "0021")
+        store = PostgreSQLPluginCatalog(connection)
+        candidate = replace(
+            original,
+            reference=PluginReference(uuid4(), "v1"),
+            variables=(replace(definition, minimum_value=Decimal("2E-150000")),),
+        )
+        event = SecurityAuditEvent(
+            uuid4(),
+            datetime.now(UTC),
+            SecurityAction.REGISTER_PLUGIN,
+            AuditOutcome.APPROVED,
+            uuid4(),
+            Principal(uuid4(), PrincipalKind.USER),
+            candidate.reference.id,
+        )
+        with pytest.raises(PersistenceConstraintViolation, match="Variable version"):
+            await store.register(candidate, event)
+        assert await store.get(original.reference) == original
+        assert await store.get(candidate.reference) is None
+        assert await store.register(replace(candidate, variables=(definition,)), event)
+
+    _run_live_case(scenario, revision="0020")
 
 
 def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:

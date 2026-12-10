@@ -26,7 +26,7 @@ from extractflowia.ports.persistence import (
 )
 from extractflowia.security.audit import SecurityAuditEvent
 
-from .schema import plugin_versions
+from .schema import plugin_versions, variable_definition_claims
 from .security import security_audit_insert
 
 
@@ -67,6 +67,7 @@ class PostgreSQLPluginCatalog:
                             "Plugin version already has a definition"
                         )
                     return False
+                await _claim_definitions(session, manifest)
                 await session.execute(security_audit_insert(event))
                 return True
         except (SQLAlchemyError, InvalidPluginManifest):
@@ -150,6 +151,39 @@ class PostgreSQLPluginCatalog:
             .order_by(columns.plugin_id, columns.version)
         )
         return tuple(_decode(payload) for payload in payloads)
+
+
+async def _claim_definitions(session: AsyncSession, manifest: PluginManifest) -> None:
+    claims = variable_definition_claims.c
+    plugins = plugin_versions.c
+    ordered = sorted(manifest.variables, key=lambda item: item.reference.variable_id)
+    for definition in ordered:
+        reference = definition.reference
+        inserted = await session.scalar(
+            insert(variable_definition_claims)
+            .values(
+                variable_id=reference.variable_id,
+                version=reference.version,
+                plugin_id=manifest.reference.id,
+                plugin_version=manifest.reference.version,
+            )
+            .on_conflict_do_nothing(index_elements=[claims.variable_id, claims.version])
+            .returning(claims.variable_id)
+        )
+        if inserted is not None:
+            continue
+        payload = await session.scalar(
+            select(plugins.payload)
+            .select_from(variable_definition_claims.join(plugin_versions))
+            .where(
+                claims.variable_id == reference.variable_id,
+                claims.version == reference.version,
+            )
+        )
+        if payload is None or definition not in _decode(payload).variables:
+            raise PersistenceConstraintViolation(
+                "Variable version already has a definition"
+            )
 
 
 def _decode(payload: bytes) -> PluginManifest:
