@@ -56,6 +56,7 @@ from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
 )
+from extractflowia.adapters.postgresql.plugin_catalog import PostgreSQLPluginCatalog
 from extractflowia.adapters.postgresql.profile_input import (
     ProfileInputFormat,
     read_postgresql_profile,
@@ -158,6 +159,17 @@ from extractflowia.application.execution_preparation import (
     PreparationRequest,
 )
 from extractflowia.application.metrics import OperationalMetrics
+from extractflowia.application.plugin_catalog import (
+    ACTIVATE_PLUGIN,
+    DEACTIVATE_PLUGIN,
+    REGISTER_PLUGIN,
+    PluginCatalogAdministration,
+)
+from extractflowia.application.plugin_resolution import (
+    PluginResolutionError,
+    PluginResolutionIssue,
+    resolve_plugins,
+)
 from extractflowia.application.projects import (
     CREATE_PROJECT,
     UPDATE_PROJECT,
@@ -1438,6 +1450,100 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
             (SecurityAction.CREATE_ENTITY_GROUP, AuditOutcome.DENIED),
             (SecurityAction.READ_ENTITY_GROUP, AuditOutcome.DENIED),
         }
+
+    _run_live_case(scenario)
+
+
+def test_live_plugin_versions_preserve_history_and_audit_availability() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        store = PostgreSQLPluginCatalog(connection)
+        audit = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        role = Role(
+            "plugin-fixture",
+            frozenset({REGISTER_PLUGIN, ACTIVATE_PLUGIN, DEACTIVATE_PLUGIN}),
+        )
+        assert await grants.grant(
+            RoleGrant(actor, role.name, AccessScope(ScopeKind.PLATFORM)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        catalog = PluginCatalogAdministration(
+            AuthorizationService((role,), grants),
+            store,
+            audit,
+            framework_version="v1",
+        )
+        definition = VariableDefinition(
+            VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            "Fixture",
+            "Observed fixture",
+            ValueKind.DECIMAL,
+            minimum_value=Decimal("0.1000000000000000001"),
+        )
+        dependency = PluginManifest(
+            PluginReference(uuid4(), "v1"),
+            "Base",
+            "Base fixture",
+            PluginCategory.CORE,
+            (definition,),
+        )
+        plugin = replace(
+            dependency,
+            reference=PluginReference(uuid4(), "v1"),
+            dependencies=(dependency.reference,),
+        )
+        correlation = uuid4()
+        denied = Principal(uuid4(), PrincipalKind.USER)
+        with pytest.raises(AuthorizationDenied):
+            await catalog.register(denied, plugin, correlation_id=correlation)
+        assert await store.get(plugin.reference) is None
+        assert await catalog.register(actor, plugin, correlation_id=correlation)
+        assert not await catalog.register(actor, plugin, correlation_id=correlation)
+        assert await store.available() == ()
+        with pytest.raises(PersistenceConstraintViolation):
+            await catalog.register(
+                actor, replace(plugin, name="Changed"), correlation_id=correlation
+            )
+        with pytest.raises(PluginResolutionError) as unresolved:
+            await catalog.set_active(
+                actor, plugin.reference, active=True, correlation_id=correlation
+            )
+        assert unresolved.value.issue is PluginResolutionIssue.MISSING_PLUGIN
+
+        assert await catalog.register(actor, dependency, correlation_id=correlation)
+        for entry in (dependency, plugin):
+            assert await catalog.set_active(
+                actor, entry.reference, active=True, correlation_id=correlation
+            )
+        assert not await catalog.set_active(
+            actor, plugin.reference, active=True, correlation_id=correlation
+        )
+        assert resolve_plugins(
+            (plugin.reference,), await store.available(), framework_version="v1"
+        ) == (dependency, plugin)
+        assert await catalog.set_active(
+            actor, plugin.reference, active=False, correlation_id=correlation
+        )
+        assert await store.available() == (dependency,)
+        assert await store.get(plugin.reference) == plugin
+
+        rows = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(security_audit_events.c.correlation_id == correlation)
+        )
+        assert sorted(tuple(row) for row in rows) == sorted(
+            [
+                (SecurityAction.REGISTER_PLUGIN, AuditOutcome.DENIED),
+                (SecurityAction.REGISTER_PLUGIN, AuditOutcome.APPROVED),
+                (SecurityAction.REGISTER_PLUGIN, AuditOutcome.APPROVED),
+                (SecurityAction.ACTIVATE_PLUGIN, AuditOutcome.APPROVED),
+                (SecurityAction.ACTIVATE_PLUGIN, AuditOutcome.APPROVED),
+                (SecurityAction.DEACTIVATE_PLUGIN, AuditOutcome.APPROVED),
+            ]
+        )
 
     _run_live_case(scenario)
 

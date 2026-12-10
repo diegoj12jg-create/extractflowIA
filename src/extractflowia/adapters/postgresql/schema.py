@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    false,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -430,5 +431,19 @@ execution_configuration_entities = Table(
         ["project_id", "entity_id"],
         ["entities.project_id", "entities.id"],
         name="fk_execution_configuration_entity_project",
+    ),
+)
+
+
+plugin_versions = Table(
+    "plugin_versions",
+    metadata,
+    Column("plugin_id", Uuid, primary_key=True),
+    Column("version", Text, primary_key=True),
+    Column("payload", LargeBinary, nullable=False),
+    Column("active", Boolean, nullable=False, server_default=false()),
+    CheckConstraint(
+        "octet_length(payload) BETWEEN 1 AND 1048576",
+        name="ck_plugin_version_payload_size",
     ),
 )
