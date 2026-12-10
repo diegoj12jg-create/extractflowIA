@@ -1,10 +1,12 @@
-"""Retain size-bounded JSON Lines telemetry in a dedicated private directory."""
+"""Retain rotated JSON Lines telemetry in a dedicated private directory."""
 
 import asyncio
 import fcntl
 import os
 import stat
+from datetime import timedelta
 from pathlib import Path
+from time import time_ns
 
 from extractflowia.ports.observability import OperationalEvent
 
@@ -18,7 +20,14 @@ _MAX_ARCHIVES = 32
 class LocalTelemetryDestination:
     """Append optional logs through one in-flight filesystem operation."""
 
-    def __init__(self, directory: Path, *, segment_bytes: int, archives: int) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        segment_bytes: int,
+        archives: int,
+        segment_age: timedelta | None = None,
+    ) -> None:
         if not directory.is_absolute():
             raise ValueError("Telemetry requires an absolute private directory")
         if type(segment_bytes) is not int or segment_bytes < 1:
@@ -27,6 +36,15 @@ class LocalTelemetryDestination:
             raise ValueError(
                 f"Telemetry archive count must be between 1 and {_MAX_ARCHIVES}"
             )
+        if segment_age is not None and (
+            not isinstance(segment_age, timedelta) or segment_age <= timedelta(0)
+        ):
+            raise ValueError("Telemetry segment age must be positive")
+        self._segment_age_ns = (
+            segment_age // timedelta(microseconds=1) * 1000
+            if segment_age is not None
+            else None
+        )
         self._directory = directory
         self._segment_bytes = segment_bytes
         self._archives = archives
@@ -63,10 +81,21 @@ class LocalTelemetryDestination:
             lock = self._open_file(directory, _LOCK)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                now = time_ns()
                 active = self._open_file(directory, _ACTIVE)
                 try:
                     previous_size = os.fstat(active).st_size
-                    if previous_size + len(payload) <= self._segment_bytes:
+                    # The lock mtime carries the start time across writer restarts.
+                    age = now - os.fstat(lock).st_mtime_ns
+                    expired = (
+                        self._segment_age_ns is not None and age >= self._segment_age_ns
+                    )
+                    if previous_size == 0:
+                        os.utime(lock, ns=(now, now))
+                    if not previous_size or (
+                        not expired
+                        and previous_size + len(payload) <= self._segment_bytes
+                    ):
                         self._write_line(active, payload, previous_size)
                         return
                 finally:
@@ -75,6 +104,7 @@ class LocalTelemetryDestination:
                 self._rotate(directory)
                 active = self._open_file(directory, _ACTIVE)
                 try:
+                    os.utime(lock, ns=(now, now))
                     self._write_line(active, payload, 0)
                 finally:
                     os.close(active)

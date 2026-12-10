@@ -1,8 +1,9 @@
 import asyncio
 import json
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -87,5 +88,45 @@ def test_local_sink_refuses_symlinks_and_does_not_rotate_untrusted_files(
         assert archive.is_symlink()
         assert active.read_bytes() == encode_event_line(event)
         assert protected.read_text() == "private fixture"
+
+    asyncio.run(scenario())
+
+
+def test_local_sink_rotates_by_segment_age_after_reopening(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        directory = tmp_path / "telemetry"
+        directory.mkdir(mode=0o700)
+        events = [_event() for _ in range(3)]
+        original = LocalTelemetryDestination(
+            directory, segment_bytes=4096, archives=2, segment_age=timedelta(seconds=60)
+        )
+        started_ns = 1_800_000_000_000_000_000
+        with patch(
+            "extractflowia.adapters.local_telemetry.time_ns", return_value=started_ns
+        ):
+            await original.write(events[0])
+        with patch(
+            "extractflowia.adapters.local_telemetry.time_ns",
+            return_value=started_ns + 59_000_000_000,
+        ):
+            await original.write(events[1])
+        lock = directory / ".telemetry.lock"
+        assert lock.stat().st_mtime_ns == started_ns
+
+        reopened = LocalTelemetryDestination(
+            directory, segment_bytes=4096, archives=2, segment_age=timedelta(seconds=60)
+        )
+        with patch(
+            "extractflowia.adapters.local_telemetry.time_ns",
+            return_value=started_ns + 60_000_000_000,
+        ):
+            await reopened.write(events[2])
+        assert (directory / "telemetry.01.jsonl").read_bytes() == b"".join(
+            encode_event_line(event) for event in events[:2]
+        )
+        assert (directory / "telemetry.jsonl").read_bytes() == encode_event_line(
+            events[2]
+        )
+        assert lock.stat().st_mtime_ns == started_ns + 60_000_000_000
 
     asyncio.run(scenario())
