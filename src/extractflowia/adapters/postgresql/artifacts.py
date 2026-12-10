@@ -2,8 +2,9 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import RowMapping, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from extractflowia.domain.identity import ProjectId
+from extractflowia.domain.temporal import timestamp_utc
 from extractflowia.ports.artifacts import (
     ArtifactId,
     ArtifactKind,
@@ -77,22 +79,27 @@ class PostgreSQLArtifactCatalog:
                 )
             )
             row = result.mappings().one_or_none()
-            if row is None:
-                return None
-            reference = (
-                ArtifactReference(artifact_id, row["size_bytes"], row["sha256"])
-                if row["sha256"] is not None
-                else None
+            return _record(row, project_id) if row is not None else None
+
+    async def list_pending(
+        self, project_id: ProjectId, store_name: str, *, before: datetime, limit: int
+    ) -> tuple[ArtifactRecord, ...]:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Pending artifact limit must be between 1 and 1000")
+        cutoff = timestamp_utc(before)
+        async with self._transaction() as database:
+            result = await database.execute(
+                select(artifact_records)
+                .where(
+                    artifact_records.c.project_id == project_id,
+                    artifact_records.c.store_name == store_name,
+                    artifact_records.c.created_at < cutoff,
+                    artifact_records.c.sha256.is_(None),
+                )
+                .order_by(artifact_records.c.created_at, artifact_records.c.id)
+                .limit(limit)
             )
-            return ArtifactRecord(
-                artifact_id,
-                project_id,
-                ArtifactKind(row["kind"]),
-                row["media_type"],
-                row["store_name"],
-                row["created_at"],
-                reference,
-            )
+            return tuple(_record(row, project_id) for row in result.mappings())
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncSession]:
@@ -111,3 +118,21 @@ class PostgreSQLArtifactCatalog:
         else:
             return
         raise error
+
+
+def _record(row: RowMapping, project_id: ProjectId) -> ArtifactRecord:
+    artifact_id = ArtifactId(row["id"])
+    reference = (
+        ArtifactReference(artifact_id, row["size_bytes"], row["sha256"])
+        if row["sha256"] is not None
+        else None
+    )
+    return ArtifactRecord(
+        artifact_id,
+        project_id,
+        ArtifactKind(row["kind"]),
+        row["media_type"],
+        row["store_name"],
+        row["created_at"],
+        reference,
+    )

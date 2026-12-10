@@ -113,3 +113,9 @@ class ArtifactCatalog(Protocol):
     async def find(
         self, project_id: ProjectId, artifact_id: ArtifactId
     ) -> ArtifactRecord | None: ...
+
+    async def list_pending(
+        self, project_id: ProjectId, store_name: str, *, before: datetime, limit: int
+    ) -> tuple[ArtifactRecord, ...]:
+        """Return a bounded prefix of unresolved registrations in stable chronological order."""
+        ...

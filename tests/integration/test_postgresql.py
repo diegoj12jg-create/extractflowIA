@@ -50,10 +50,12 @@ from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.ports.artifacts import (
     ArtifactId,
+    ArtifactIntegrityError,
     ArtifactKind,
     ArtifactLimitExceeded,
     ArtifactRecord,
     ArtifactReference,
+    ArtifactUnavailable,
 )
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
@@ -581,6 +583,80 @@ async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -
     )
     assert failed is not None
     assert [path.name for path in root.iterdir()] == [ready.id.hex]
+
+
+def test_live_postgresql_reconciles_interrupted_artifact(tmp_path: Path) -> None:
+    _run_live_case(partial(_artifact_reconciliation, directory=tmp_path))
+
+
+async def _artifact_reconciliation(
+    connection: AsyncConnection, *, directory: Path
+) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Recovery project", now, now)
+    another = Project(ProjectId(uuid4()), "Other recovery project", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(project)
+        await work.projects.add(another)
+
+    root = directory / "recovery-store"
+    root.mkdir(mode=0o700)
+    store = LocalArtifactStore(root, max_bytes=32)
+    catalog = PostgreSQLArtifactCatalog(connection)
+    recoverer = ArtifactRegistration(
+        catalog, store, "fixture-store", max_concurrent_writes=1
+    )
+    older = ArtifactRecord(
+        ArtifactId(uuid4()),
+        project.id,
+        ArtifactKind.EVIDENCE,
+        "text/plain",
+        "fixture-store",
+        now,
+    )
+    interrupted = replace(
+        older, id=ArtifactId(uuid4()), created_at=now + timedelta(seconds=1)
+    )
+    wrong_store = replace(older, id=ArtifactId(uuid4()), store_name="other-store")
+    wrong_project = replace(older, id=ArtifactId(uuid4()), project_id=another.id)
+    for record in (interrupted, older, wrong_store, wrong_project):
+        await catalog.stage(record)
+
+    cutoff = now + timedelta(seconds=2)
+    assert await catalog.list_pending(
+        project.id, "fixture-store", before=cutoff, limit=1
+    ) == (older,)
+    assert (
+        await catalog.list_pending(project.id, "fixture-store", before=now, limit=10)
+        == ()
+    )
+    assert await catalog.list_pending(
+        project.id, "fixture-store", before=cutoff, limit=10
+    ) == (older, interrupted)
+
+    payload = b"verified recovery fixture"
+    expected = ArtifactReference(
+        interrupted.id, len(payload), sha256(payload).hexdigest()
+    )
+    with pytest.raises(ArtifactIntegrityError):
+        await recoverer.reconcile(project.id, expected)
+    assert await catalog.find(project.id, expected.id) == interrupted
+
+    store.store(BytesIO(payload), artifact_id=interrupted.id)
+    with pytest.raises(ArtifactUnavailable):
+        await recoverer.reconcile(another.id, expected)
+    with pytest.raises(ArtifactIntegrityError):
+        await recoverer.reconcile(project.id, replace(expected, sha256="0" * 64))
+    assert await catalog.find(project.id, expected.id) == interrupted
+
+    available = await recoverer.reconcile(project.id, expected)
+    assert available.reference == expected
+    assert await recoverer.reconcile(project.id, expected) == available
+    assert await catalog.list_pending(
+        project.id, "fixture-store", before=cutoff, limit=10
+    ) == (older,)
+    with pytest.raises(ArtifactIntegrityError):
+        await recoverer.reconcile(project.id, replace(expected, sha256="0" * 64))
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:

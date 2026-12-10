@@ -1,8 +1,10 @@
 """Stage, verify and confirm artifact content across independent storage systems."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -53,22 +55,62 @@ class ArtifactRegistration:
             self._store_name,
             datetime.now(UTC),
         )
-        if self._slots.locked():
-            raise ArtifactUnavailable("Artifact write capacity is exhausted")
-        await self._slots.acquire()
+        await self._take_slot()
         try:
             await self._catalog.stage(record)
-            writing = asyncio.create_task(
-                asyncio.to_thread(self._write_verified, record.id, source)
-            )
         except BaseException:
             self._slots.release()
             raise
-        writing.add_done_callback(self._complete_write)
-        reference = await asyncio.shield(writing)
+        reference = await self._run_file_work(
+            partial(self._write_verified, record.id, source)
+        )
         if not await self._catalog.confirm(project_id, reference):
             raise ArtifactUnavailable("Artifact registration could not be confirmed")
         return replace(record, reference=reference)
+
+    async def reconcile(
+        self, project_id: ProjectId, expected: ArtifactReference
+    ) -> ArtifactRecord:
+        """Confirm interrupted content against a reference from an authorized, trusted source."""
+        record = await self._catalog.find(project_id, expected.id)
+        if record is None or record.store_name != self._store_name:
+            raise ArtifactUnavailable("Artifact registration is unavailable")
+        if record.reference is not None and record.reference != expected:
+            raise ArtifactIntegrityError(
+                "Artifact reference does not match its registration"
+            )
+
+        await self._take_slot()
+        await self._run_file_work(partial(self._verify, expected))
+        if record.reference is not None:
+            return record
+        if await self._catalog.confirm(project_id, expected):
+            return replace(record, reference=expected)
+
+        current = await self._catalog.find(project_id, expected.id)
+        if (
+            current is not None
+            and current.store_name == self._store_name
+            and current.reference == expected
+        ):
+            return current
+        raise ArtifactUnavailable("Artifact registration could not be confirmed")
+
+    async def _take_slot(self) -> None:
+        if self._slots.locked():
+            raise ArtifactUnavailable("Artifact I/O capacity is exhausted")
+        await self._slots.acquire()
+
+    async def _run_file_work(
+        self, operation: Callable[[], ArtifactReference]
+    ) -> ArtifactReference:
+        try:
+            work = asyncio.create_task(asyncio.to_thread(operation))
+        except BaseException:
+            self._slots.release()
+            raise
+        work.add_done_callback(self._complete_work)
+        return await asyncio.shield(work)
 
     def _write_verified(
         self, artifact_id: ArtifactId, source: BinaryIO
@@ -78,10 +120,13 @@ class ArtifactRegistration:
             raise ArtifactIntegrityError(
                 "Stored content has an unexpected artifact identity"
             )
+        return self._verify(reference)
+
+    def _verify(self, reference: ArtifactReference) -> ArtifactReference:
         with self._store.open_verified(reference):
             return reference
 
-    def _complete_write(self, writing: asyncio.Task[ArtifactReference]) -> None:
+    def _complete_work(self, work: asyncio.Task[ArtifactReference]) -> None:
         self._slots.release()
-        if not writing.cancelled():
-            writing.exception()
+        if not work.cancelled():
+            work.exception()
