@@ -12,13 +12,20 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
+from extractflowia.adapters.postgresql.login import (
+    LoginAttemptLimits,
+    PostgreSQLLoginStore,
+)
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
-from extractflowia.adapters.postgresql.schema import security_audit_events
+from extractflowia.adapters.postgresql.schema import (
+    login_attempts,
+    security_audit_events,
+)
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
@@ -31,7 +38,14 @@ from extractflowia.security.audit import (
     SecurityAction,
     SecurityAuditEvent,
 )
+from extractflowia.security.authentication import (
+    AuthenticationDenied,
+    AuthenticationService,
+    LoginAccount,
+)
 from extractflowia.security.authorization import Principal, PrincipalKind
+from extractflowia.security.passwords import PasswordCredentials
+from extractflowia.security.secrets import SecretValue
 from extractflowia.security.sessions import InvalidSession, SessionService
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -157,8 +171,71 @@ async def _security_roundtrip(connection: AsyncConnection) -> None:
     }
 
 
+async def _login_roundtrip(connection: AsyncConnection) -> None:
+    accounts = PostgreSQLLoginStore(
+        connection,
+        LoginAttemptLimits(per_account=2, per_client=3, window=timedelta(minutes=1)),
+        SecretValue(bytes(range(32))),
+    )
+    security = PostgreSQLSecurityStore(connection)
+    passwords = PasswordCredentials()
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    password = "fictional account password"
+    account = LoginAccount(
+        "fixture-login", actor, passwords.hash(password), active=True
+    )
+    await accounts.create(account)
+    with pytest.raises(PersistenceConstraintViolation):
+        await accounts.create(
+            replace(account, principal=Principal(uuid4(), PrincipalKind.USER))
+        )
+    assert await accounts.find(account.login_name) == account
+
+    sessions = SessionService(security, timedelta(minutes=10))
+    service = AuthenticationService(
+        accounts,
+        accounts,
+        passwords,
+        sessions,
+        passwords.hash("fictional dummy verifier"),
+        max_verifications=1,
+        audit=security,
+    )
+    login = await service.sign_in(
+        account.login_name, password, client_id="fixture-client"
+    )
+    assert await sessions.authenticate(login.session.token.reveal()) == actor
+    with pytest.raises(AuthenticationDenied):
+        await service.sign_in(
+            account.login_name, "wrong fixture", client_id="fixture-client"
+        )
+    with pytest.raises(AuthenticationDenied):
+        await service.sign_in(account.login_name, password, client_id="fixture-client")
+
+    # The account denial consumes the third client attempt, despite another eligible account.
+    assert not await accounts.take_attempt("another-login", "fixture-client")
+    assert not await accounts.take_attempt(account.login_name, "different-client")
+
+    counters = await connection.execute(
+        select(login_attempts.c.key_digest, login_attempts.c.attempt_count)
+    )
+    rows = counters.all()
+    assert sorted(row.attempt_count for row in rows) == [1, 2, 3]
+    assert all(len(row.key_digest) == 32 for row in rows)
+
+    await connection.execute(
+        update(login_attempts).values(expires_at=func.statement_timestamp())
+    )
+    renewed = await service.sign_in(
+        account.login_name, password, client_id="fixture-client"
+    )
+    assert await sessions.authenticate(renewed.session.token.reveal()) == actor
+
+
 @pytest.mark.parametrize(
-    "case", [_project_roundtrip, _security_roundtrip], ids=["projects", "security"]
+    "case",
+    [_project_roundtrip, _security_roundtrip, _login_roundtrip],
+    ids=["projects", "security", "login"],
 )
 def test_live_postgresql_transactions(
     case: Callable[[AsyncConnection], Awaitable[None]],

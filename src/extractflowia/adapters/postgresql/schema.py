@@ -1,10 +1,12 @@
 """PostgreSQL metadata for operational records."""
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
+    Integer,
     LargeBinary,
     MetaData,
     Table,
@@ -81,4 +83,31 @@ security_audit_events = Table(
     CheckConstraint(
         "outcome IN ('approved', 'denied')", name="ck_security_audit_outcome"
     ),
+)
+
+
+login_accounts = Table(
+    "login_accounts",
+    metadata,
+    Column("principal_id", Uuid, primary_key=True),
+    Column("login_name", Text, nullable=False),
+    Column("password_hash", Text, nullable=False),
+    Column("active", Boolean, nullable=False),
+    UniqueConstraint("login_name", name="uq_login_accounts_login_name"),
+    CheckConstraint(
+        "char_length(login_name) BETWEEN 1 AND 254",
+        name="ck_login_accounts_name_length",
+    ),
+)
+
+login_attempts = Table(
+    "login_attempts",
+    metadata,
+    Column("key_digest", LargeBinary, primary_key=True),
+    Column("attempt_count", Integer, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "octet_length(key_digest) = 32", name="ck_login_attempts_digest_length"
+    ),
+    CheckConstraint("attempt_count > 0", name="ck_login_attempts_positive_count"),
 )
