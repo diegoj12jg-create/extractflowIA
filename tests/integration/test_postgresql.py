@@ -35,6 +35,11 @@ from extractflowia.application.accounts import (
     ENABLE_ACCOUNT,
     AccountAdministration,
 )
+from extractflowia.application.roles import (
+    RoleAdministration,
+    RoleChange,
+    role_change_permission,
+)
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.ports.persistence import (
@@ -429,6 +434,64 @@ async def _role_roundtrip(connection: AsyncConnection) -> None:
     }
 
 
+async def _delegation_roundtrip(connection: AsyncConnection) -> None:
+    store = PostgreSQLRoleGrantStore(connection)
+    security = PostgreSQLSecurityStore(connection)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Delegation fixture project", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(project)
+
+    bootstrap = Principal(uuid4(), PrincipalKind.USER)
+    delegator = Principal(uuid4(), PrincipalKind.USER)
+    worker = Principal(uuid4(), PrincipalKind.SERVICE)
+    scope = AccessScope(ScopeKind.PROJECT, project.id)
+    permission = Permission("execution", "read")
+    reader = Role("fixture-delegated-reader", frozenset({permission}))
+    administrator = Role(
+        "fixture-project-delegator",
+        frozenset({role_change_permission(reader.name, RoleChange.GRANT)}),
+    )
+    correlation = uuid4()
+    assert await store.grant(
+        RoleGrant(delegator, administrator.name, scope),
+        actor=bootstrap,
+        correlation_id=uuid4(),
+    )
+    authorization = AuthorizationService((reader, administrator), store)
+    service = RoleAdministration(
+        authorization, store, security, frozenset({reader.name, administrator.name})
+    )
+    grant = RoleGrant(worker, reader.name, scope)
+
+    with pytest.raises(AuthorizationDenied):
+        await service.change(
+            delegator,
+            replace(grant, scope=AccessScope(ScopeKind.PLATFORM)),
+            RoleChange.GRANT,
+            correlation_id=correlation,
+        )
+    assert await service.change(
+        delegator, grant, RoleChange.GRANT, correlation_id=correlation
+    )
+    with pytest.raises(AuthorizationDenied):
+        await service.change(
+            delegator, grant, RoleChange.REVOKE, correlation_id=correlation
+        )
+    await authorization.require(worker, permission, scope)
+
+    records = await connection.execute(
+        select(security_audit_events.c.action, security_audit_events.c.outcome).where(
+            security_audit_events.c.correlation_id == correlation
+        )
+    )
+    assert {tuple(row) for row in records} == {
+        ("grant_role", "denied"),
+        ("grant_role", "approved"),
+        ("revoke_role", "denied"),
+    }
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -437,8 +500,9 @@ async def _role_roundtrip(connection: AsyncConnection) -> None:
         _login_roundtrip,
         _account_maintenance,
         _role_roundtrip,
+        _delegation_roundtrip,
     ],
-    ids=["projects", "security", "account-login", "maintenance", "roles"],
+    ids=["projects", "security", "account-login", "maintenance", "roles", "delegation"],
 )
 def test_live_postgresql_transactions(
     case: Callable[[AsyncConnection], Awaitable[None]],
