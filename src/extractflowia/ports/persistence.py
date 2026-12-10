@@ -76,6 +76,10 @@ class EntityRepository(Protocol):
         self, project_id: ProjectId, entity_id: EntityId
     ) -> Entity | None: ...
 
+    async def existing_ids(
+        self, project_id: ProjectId, entity_ids: frozenset[EntityId]
+    ) -> frozenset[EntityId]: ...
+
     async def list_by_project(
         self, project_id: ProjectId, *, limit: int, after: EntityId | None = None
     ) -> EntityPage: ...

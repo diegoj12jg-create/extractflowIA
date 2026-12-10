@@ -490,6 +490,18 @@ class _Entities:
         row = result.mappings().one_or_none()
         return _entity(row) if row is not None else None
 
+    async def existing_ids(
+        self, project_id: ProjectId, entity_ids: frozenset[EntityId]
+    ) -> frozenset[EntityId]:
+        if not entity_ids:
+            return frozenset()
+        result = await self._session.execute(
+            select(entities.c.id).where(
+                entities.c.project_id == project_id, entities.c.id.in_(entity_ids)
+            )
+        )
+        return frozenset(EntityId(row.id) for row in result)
+
     async def list_by_project(
         self, project_id: ProjectId, *, limit: int, after: EntityId | None = None
     ) -> EntityPage:

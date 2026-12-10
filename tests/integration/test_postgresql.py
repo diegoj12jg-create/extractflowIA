@@ -109,6 +109,11 @@ from extractflowia.application.artifacts import (
     ArtifactRegistration,
 )
 from extractflowia.application.audit import READ_SECURITY_AUDIT, SecurityAuditReview
+from extractflowia.application.configuration_limits import (
+    ConfigurationLayer,
+    ExecutionLimits,
+    LimitAuthority,
+)
 from extractflowia.application.credentials import (
     ACTIVATE_CREDENTIAL,
     DISABLE_CREDENTIAL,
@@ -133,6 +138,12 @@ from extractflowia.application.entity_registration import (
     REGISTER_ENTITY,
     UPDATE_ENTITY,
     EntityImportConfirmation,
+)
+from extractflowia.application.execution_preflight import (
+    PREPARE_EXTRACTION,
+    ExecutionPreflight,
+    ExtractionPreflightError,
+    PreflightIssue,
 )
 from extractflowia.application.metrics import OperationalMetrics
 from extractflowia.application.projects import (
@@ -1423,9 +1434,14 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         now = datetime.now(UTC)
         project = Project(ProjectId(uuid4()), "Schema fixture", now, now)
         other = replace(project, id=ProjectId(uuid4()))
-        async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        persistence = PostgreSQLProjectPersistence(connection)
+        entity = Entity(EntityId(uuid4()), project.id, "Fixture", "region", now, now)
+        foreign = replace(entity, id=EntityId(uuid4()), project_id=other.id)
+        async with persistence.transaction() as work:
             await work.projects.add(project)
             await work.projects.add(other)
+            await work.entities.add(entity)
+            await work.entities.add(foreign)
         name = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(name, str)
         store = await PostgreSQLSchemaSnapshots.open(
@@ -1436,7 +1452,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         actor = Principal(uuid4(), PrincipalKind.USER)
         role = Role(
             "schema-snapshot-fixture",
-            frozenset({SAVE_SCHEMA_SNAPSHOT, READ_SCHEMA_SNAPSHOT}),
+            frozenset({SAVE_SCHEMA_SNAPSHOT, READ_SCHEMA_SNAPSHOT, PREPARE_EXTRACTION}),
         )
         assert await grants.grant(
             RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
@@ -1465,6 +1481,40 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             profile, ExecutionSelection(), (plugin,), framework_version="v1"
         )
         correlation = uuid4()
+        preflight = ExecutionPreflight(
+            AuthorizationService((role,), grants), persistence, audit
+        )
+        defaults = {ConfigurationLayer.SYSTEM: ExecutionLimits(1000, 2, 100)}
+        restrictions = {LimitAuthority.PROJECT: ExecutionLimits(1500, 2, 150)}
+        prepared = await preflight.prepare(
+            actor,
+            project.id,
+            frozenset({entity.id}),
+            profile,
+            ExecutionSelection(),
+            (plugin,),
+            framework_version="v1",
+            defaults=defaults,
+            restrictions=restrictions,
+            correlation_id=correlation,
+        )
+        assert prepared.schema == schema and prepared.entity_ids == (entity.id,)
+        assert prepared.profile_version == profile.version
+        assert [limit.value for limit in prepared.limits] == [1000, 2, 100]
+        with pytest.raises(ExtractionPreflightError) as refused_selection:
+            await preflight.prepare(
+                actor,
+                project.id,
+                frozenset({entity.id, foreign.id}),
+                profile,
+                ExecutionSelection(),
+                (plugin,),
+                framework_version="v1",
+                defaults=defaults,
+                restrictions=restrictions,
+                correlation_id=correlation,
+            )
+        assert refused_selection.value.issue is PreflightIssue.ENTITY_UNAVAILABLE
         assert await snapshots.save(
             actor, project.id, schema, correlation_id=correlation
         )

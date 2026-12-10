@@ -1,0 +1,141 @@
+"""Validate project membership and compile an effective extraction configuration."""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from uuid import UUID, uuid4
+
+from extractflowia.domain.extraction_profiles import (
+    ExecutionSelection,
+    ExtractionProfile,
+)
+from extractflowia.domain.identity import EntityId, ProjectId
+from extractflowia.domain.plugins import PluginManifest
+from extractflowia.ports.persistence import ProjectPersistence
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+    SecurityAuditStore,
+)
+from extractflowia.security.authorization import (
+    AccessScope,
+    AuthorizationDenied,
+    AuthorizationService,
+    Permission,
+    Principal,
+    ScopeKind,
+)
+
+from .configuration_limits import (
+    ConfigurationLayer,
+    ExecutionLimits,
+    LimitAuthority,
+    ResolvedLimit,
+    resolve_execution_limits,
+)
+from .schema_compiler import UnifiedSchema, compile_schema
+
+PREPARE_EXTRACTION = Permission("extraction", "prepare")
+
+
+class PreflightIssue(StrEnum):
+    ENTITY_SELECTION_INVALID = "entity_selection_invalid"
+    ENTITY_UNAVAILABLE = "entity_unavailable"
+    LIMIT_UNSET = "limit_unset"
+
+
+class ExtractionPreflightError(ValueError):
+    def __init__(self, issue: PreflightIssue) -> None:
+        self.issue = issue
+        super().__init__(f"Extraction preflight failed ({issue.value})")
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedExtraction:
+    project_id: ProjectId
+    entity_ids: tuple[EntityId, ...]
+    profile_id: UUID
+    profile_version: str
+    schema: UnifiedSchema
+    limits: tuple[ResolvedLimit, ...]
+
+
+class ExecutionPreflight:
+    def __init__(
+        self,
+        authorization: AuthorizationService,
+        persistence: ProjectPersistence,
+        audit: SecurityAuditStore,
+    ) -> None:
+        self._authorization = authorization
+        self._persistence = persistence
+        self._audit = audit
+
+    async def prepare(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        entity_ids: frozenset[EntityId],
+        profile: ExtractionProfile,
+        selection: ExecutionSelection,
+        available: Iterable[PluginManifest],
+        *,
+        framework_version: str,
+        defaults: Mapping[ConfigurationLayer, ExecutionLimits],
+        restrictions: Mapping[LimitAuthority, ExecutionLimits],
+        correlation_id: UUID,
+    ) -> PreparedExtraction:
+        """Validate local inputs without scheduling tasks or making provider calls."""
+        await self._require(actor, project_id, correlation_id)
+        if not 1 <= len(entity_ids) <= 10_000 or any(
+            not isinstance(identifier, UUID) for identifier in entity_ids
+        ):
+            raise ExtractionPreflightError(PreflightIssue.ENTITY_SELECTION_INVALID)
+        limits = resolve_execution_limits(defaults, restrictions)
+        if any(limit.value is None for limit in limits):
+            raise ExtractionPreflightError(PreflightIssue.LIMIT_UNSET)
+        schema = compile_schema(
+            profile, selection, available, framework_version=framework_version
+        )
+        async with self._persistence.transaction() as work:
+            existing = await work.entities.existing_ids(project_id, entity_ids)
+        if existing != entity_ids:
+            raise ExtractionPreflightError(PreflightIssue.ENTITY_UNAVAILABLE)
+        return PreparedExtraction(
+            project_id,
+            tuple(sorted(entity_ids)),
+            profile.id,
+            profile.version,
+            schema,
+            limits,
+        )
+
+    async def _require(
+        self, actor: Principal, project_id: ProjectId, correlation_id: UUID
+    ) -> None:
+        try:
+            await self._authorization.require(
+                actor, PREPARE_EXTRACTION, AccessScope(ScopeKind.PROJECT, project_id)
+            )
+        except AuthorizationDenied:
+            pass
+        else:
+            return
+
+        try:
+            await self._audit.append(
+                SecurityAuditEvent(
+                    uuid4(),
+                    datetime.now(UTC),
+                    SecurityAction.PREPARE_EXTRACTION,
+                    AuditOutcome.DENIED,
+                    correlation_id,
+                    actor,
+                    project_id,
+                )
+            )
+        except Exception:
+            pass
+        raise AuthorizationDenied("Operation not authorized") from None
