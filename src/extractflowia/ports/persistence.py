@@ -6,7 +6,8 @@ from enum import StrEnum
 from typing import Protocol
 
 from extractflowia.domain.entities import Entity, Project
-from extractflowia.domain.identity import EntityId, ProjectId
+from extractflowia.domain.identity import EntityId, ProjectId, VariableResultId
+from extractflowia.domain.results import VariableResult
 
 
 class PersistenceUnavailable(RuntimeError):
@@ -72,3 +73,10 @@ class ProjectPersistence(Protocol):
     def transaction(self) -> AbstractAsyncContextManager[ProjectUnitOfWork]:
         """Commit the scope on success and roll it back on failure."""
         ...
+
+
+class VariableResultRepository(Protocol):
+    async def add(self, project_id: ProjectId, result: VariableResult) -> None: ...
+    async def get(
+        self, project_id: ProjectId, result_id: VariableResultId
+    ) -> VariableResult | None: ...

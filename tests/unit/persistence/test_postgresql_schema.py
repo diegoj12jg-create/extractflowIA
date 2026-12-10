@@ -32,6 +32,14 @@ def test_migrations_match_adapter_schema_without_contacting_database() -> None:
                 in sql
             )
             expected = expected.replace("retired_at TIMESTAMP WITH TIME ZONE, ", "")
+        if table.name == "entities":
+            assert (
+                "ALTER TABLE entities ADD CONSTRAINT uq_entities_project_id UNIQUE (project_id, id);"
+                in sql
+            )
+            expected = expected.replace(
+                "CONSTRAINT uq_entities_project_id UNIQUE (project_id, id), ", ""
+            )
         assert expected in sql
         for index in table.indexes:
             index_ddl = str(CreateIndex(index).compile(dialect=dialect))

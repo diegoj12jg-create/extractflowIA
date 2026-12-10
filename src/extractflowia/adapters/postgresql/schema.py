@@ -1,12 +1,15 @@
 """PostgreSQL metadata for operational records."""
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -43,6 +46,7 @@ entities = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
     Column("aliases", ARRAY(Text), nullable=False),
     Column("external_ids", JSONB, nullable=False),
+    UniqueConstraint("project_id", "id", name="uq_entities_project_id"),
     CheckConstraint("updated_at >= created_at", name="ck_entities_timestamp_order"),
     CheckConstraint(
         "jsonb_typeof(external_ids) = 'array'", name="ck_entities_external_ids_array"
@@ -209,4 +213,60 @@ artifact_purges = Table(
     Column("requested_at", DateTime(timezone=True), nullable=False),
     Column("completed_at", DateTime(timezone=True)),
     CheckConstraint("completed_at >= requested_at", name="ck_artifact_purge_order"),
+)
+
+
+variable_results = Table(
+    "variable_results",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("project_id", Uuid, nullable=False),
+    Column("entity_id", Uuid, nullable=False),
+    Column("variable_id", Uuid, nullable=False),
+    Column("variable_version", Text, nullable=False),
+    Column("execution_id", Uuid, nullable=False),
+    Column("value_kind", Text, nullable=False),
+    Column("value", JSON, nullable=False),
+    Column("evidence_ids", ARRAY(Uuid), nullable=False),
+    Column("availability", Text, nullable=False),
+    Column("processing", Text, nullable=False),
+    Column("validation", Text, nullable=False),
+    Column("consensus", Text, nullable=False),
+    Column("acceptance", Text, nullable=False),
+    Column("recovery", Text, nullable=False),
+    Column("consensus_id", Uuid),
+    Column("validation_id", Uuid),
+    Column("confidence_id", Uuid),
+    Column("revision_id", Uuid),
+    Column("explanation", Text),
+    Column("unit", Text),
+    Column("currency", Text),
+    Column("observation_scope", Text),
+    Column("precision", BigInteger),
+    Column("period_start", Date),
+    Column("period_end", Date),
+    Column("publication_date", Date),
+    Column("availability_date", Date),
+    Column("data_cutoff", DateTime(timezone=True)),
+    Column("retrieved_at", DateTime(timezone=True)),
+    Column("extracted_at", DateTime(timezone=True)),
+    Column("validated_at", DateTime(timezone=True)),
+    Column("revised_at", DateTime(timezone=True)),
+    ForeignKeyConstraint(
+        ["project_id", "entity_id"],
+        ["entities.project_id", "entities.id"],
+        name="fk_variable_results_project_entity",
+    ),
+    CheckConstraint(
+        "(period_start IS NULL AND period_end IS NULL) OR "
+        "(period_start IS NOT NULL AND period_end IS NOT NULL AND period_end >= period_start)",
+        name="ck_variable_results_period",
+    ),
+)
+Index(
+    "ix_variable_results_project_entity_definition",
+    variable_results.c.project_id,
+    variable_results.c.entity_id,
+    variable_results.c.variable_id,
+    variable_results.c.variable_version,
 )

@@ -3,7 +3,8 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from functools import partial
 from hashlib import sha256
 from io import BytesIO
@@ -58,6 +59,9 @@ from extractflowia.adapters.postgresql.schema import (
     security_audit_events,
 )
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
+from extractflowia.adapters.postgresql.variable_results import (
+    PostgreSQLVariableResultRepository,
+)
 from extractflowia.application.accounts import (
     DISABLE_ACCOUNT,
     ENABLE_ACCOUNT,
@@ -82,7 +86,28 @@ from extractflowia.application.roles import (
     role_change_permission,
 )
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
-from extractflowia.domain.identity import EntityId, ProjectId
+from extractflowia.domain.identity import (
+    EntityId,
+    EvidenceId,
+    ExecutionId,
+    ProjectId,
+    VariableDefinitionRef,
+    VariableId,
+    VariableResultId,
+)
+from extractflowia.domain.results import (
+    AcceptanceStatus,
+    Availability,
+    ProcessingStatus,
+    ResultStatus,
+    VariableResult,
+)
+from extractflowia.domain.temporal import (
+    ObservationContext,
+    ReferencePeriod,
+    TemporalMetadata,
+)
+from extractflowia.domain.values import CanonicalValue, ValueKind, ValueMetadata
 from extractflowia.ports.artifacts import (
     ArtifactHoldKind,
     ArtifactId,
@@ -1265,6 +1290,79 @@ def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> Non
             with pytest.raises(PostgreSQLNotReady) as failure:
                 await open_store(connection, schema=schema, revision=head)
             assert failure.value.issue is ReadinessIssue.PRIVILEGE_MISSING
+
+    _run_live_case(scenario)
+
+
+def test_live_postgresql_preserves_versioned_variable_results() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        project = Project(ProjectId(uuid4()), "Variable result fixture", now, now)
+        other = Project(ProjectId(uuid4()), "Other result fixture", now, now)
+        entity = Entity(EntityId(uuid4()), project.id, "Fixture", "region", now, now)
+        async with PostgreSQLProjectPersistence(connection).transaction() as work:
+            await work.projects.add(project)
+            await work.projects.add(other)
+            await work.entities.add(entity)
+
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        store = await PostgreSQLVariableResultRepository.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        result = VariableResult(
+            id=VariableResultId(uuid4()),
+            entity_id=entity.id,
+            definition=VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            execution_id=ExecutionId(uuid4()),
+            observation=ObservationContext(
+                ReferencePeriod(date(2025, 1, 1), date(2025, 12, 31)), "annual", now
+            ),
+            kind=ValueKind.DECIMAL,
+            status=ResultStatus(
+                Availability.AVAILABLE,
+                ProcessingStatus.COMPLETED,
+                acceptance=AcceptanceStatus.ACCEPTED,
+            ),
+            value=CanonicalValue(ValueKind.DECIMAL, Decimal("1234567890.012345678900")),
+            evidence_ids=(EvidenceId(uuid4()),),
+            metadata=ValueMetadata("unit", "USD", 12),
+            temporal=TemporalMetadata(
+                publication_date=date(2026, 1, 1), extracted_at=now
+            ),
+        )
+        revised_definition = replace(
+            result,
+            id=VariableResultId(uuid4()),
+            definition=replace(result.definition, version="v2"),
+            status=ResultStatus(Availability.NOT_AVAILABLE, ProcessingStatus.COMPLETED),
+            value=None,
+        )
+        structured = replace(
+            result,
+            id=VariableResultId(uuid4()),
+            definition=VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            kind=ValueKind.OBJECT,
+            value=CanonicalValue(
+                ValueKind.OBJECT,
+                (
+                    ("z_first", CanonicalValue(ValueKind.BOOLEAN, False)),
+                    ("a_second", CanonicalValue(ValueKind.INTEGER, 0)),
+                ),
+            ),
+        )
+        await store.add(project.id, structured)
+        assert await store.get(project.id, structured.id) == structured
+        await store.add(project.id, result)
+        await store.add(project.id, revised_definition)
+        with pytest.raises(PersistenceConstraintViolation):
+            await store.add(other.id, replace(result, id=VariableResultId(uuid4())))
+        assert await store.get(other.id, result.id) is None
+        stored = await store.get(project.id, result.id)
+        assert stored == result
+        assert stored.value is not None
+        assert str(stored.value.payload) == "1234567890.012345678900"
+        assert await store.get(project.id, revised_definition.id) == revised_definition
 
     _run_live_case(scenario)
 
