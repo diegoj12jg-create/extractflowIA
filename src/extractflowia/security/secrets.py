@@ -1,6 +1,6 @@
 """Authorize secret resolution before protected storage is contacted."""
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Never, Protocol, SupportsIndex
 
@@ -10,6 +10,8 @@ from .credentials import (
     SecretAccess,
     SecretLocator,
 )
+
+VALIDATE_CREDENTIAL = "validate_credential"
 
 
 class SecretValue:
@@ -73,9 +75,46 @@ class SecretManager:
     async def resolve(
         self, reference: CredentialReference, access: SecretAccess
     ) -> SecretValue:
-        credential = await self._get_metadata(reference)
-        if credential is None or not self._matches(credential, reference, access):
+        if access.operation == VALIDATE_CREDENTIAL:
             raise SecretAccessDenied("Credential access denied")
+        credential = await self._get_metadata(reference)
+        if (
+            credential is None
+            or not self._matches_scope(credential, reference, access)
+            or not credential.allows_new_use_at(datetime.now(UTC))
+        ):
+            raise SecretAccessDenied("Credential access denied")
+        return await self._resolve_authorized(credential, access)
+
+    async def validate_staged(
+        self,
+        reference: CredentialReference,
+        access: SecretAccess,
+        validate: Callable[[SecretValue], Awaitable[bool]],
+    ) -> CredentialMetadata:
+        """Validate a staged secret through an authorized, trusted caller."""
+        if access.operation != VALIDATE_CREDENTIAL:
+            raise SecretAccessDenied("Credential validation denied")
+        credential = await self._get_metadata(reference)
+        if credential is None or not self._matches_scope(credential, reference, access):
+            raise SecretAccessDenied("Credential validation denied")
+        try:
+            credential.record_validation(datetime.now(UTC))
+        except ValueError:
+            raise SecretAccessDenied("Credential validation denied") from None
+
+        secret = await self._resolve_authorized(credential, access)
+        try:
+            if await validate(secret) is True:
+                return credential.record_validation(datetime.now(UTC))
+        except Exception:
+            # The validator may include protected details in an exception.
+            pass
+        raise SecretUnavailable("Credential validation did not succeed") from None
+
+    async def _resolve_authorized(
+        self, credential: CredentialMetadata, access: SecretAccess
+    ) -> SecretValue:
         if not await self._is_authorized(access, credential):
             raise SecretAccessDenied("Credential access denied")
 
@@ -112,7 +151,7 @@ class SecretManager:
         raise SecretAccessDenied("Credential access denied")
 
     @staticmethod
-    def _matches(
+    def _matches_scope(
         credential: CredentialMetadata,
         reference: CredentialReference,
         access: SecretAccess,
@@ -121,5 +160,4 @@ class SecretManager:
             credential.reference == reference
             and credential.category is access.category
             and credential.service_id == access.service_id
-            and credential.allows_new_use_at(datetime.now(UTC))
         )
