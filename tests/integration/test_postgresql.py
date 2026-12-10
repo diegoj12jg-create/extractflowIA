@@ -20,11 +20,21 @@ from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
+from extractflowia.adapters.environment_secrets import (
+    ENVIRONMENT_PROVIDER,
+    EnvironmentSecretProvider,
+)
 from extractflowia.adapters.local_artifacts import LocalArtifactStore
 from extractflowia.adapters.postgresql.artifact_retention import (
     PostgreSQLArtifactRetention,
 )
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
+from extractflowia.adapters.postgresql.connection import (
+    PostgreSQLConnectionProfile,
+    PostgreSQLTransport,
+    check_postgresql_health,
+    create_postgresql_engine,
+)
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
@@ -101,8 +111,16 @@ from extractflowia.security.authorization import (
     RoleGrant,
     ScopeKind,
 )
+from extractflowia.security.credentials import (
+    CredentialCategory,
+    CredentialId,
+    CredentialMetadata,
+    CredentialReference,
+    SecretAccess,
+    SecretLocator,
+)
 from extractflowia.security.passwords import PasswordCredentials
-from extractflowia.security.secrets import SecretValue
+from extractflowia.security.secrets import SecretManager, SecretValue
 from extractflowia.security.sessions import (
     InvalidSession,
     SessionService,
@@ -1041,6 +1059,79 @@ async def _artifact_inventory(connection: AsyncConnection, *, directory: Path) -
         (third.id, ArtifactInventoryState.PENDING),
     ]
     assert next_page.next_cursor is None
+
+
+def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> None:
+    raw = getenv(_TEST_URL)
+    if not raw:
+        pytest.skip(f"Set {_TEST_URL} to a dedicated local PostgreSQL test database")
+    url = _local_test_url(raw)
+    password = url.password or getenv("PGPASSWORD")
+    if password is None:
+        pytest.skip("The profile test requires a password for the local fixture")
+    assert (
+        url.host is not None and url.database is not None and url.username is not None
+    )
+
+    profile_id = uuid4()
+    reference = CredentialReference(CredentialId(uuid4()), 1)
+    profile = PostgreSQLConnectionProfile(
+        profile_id,
+        "Fixture",
+        url.host,
+        url.port or 5432,
+        url.database,
+        url.username,
+        reference,
+        transport=PostgreSQLTransport.LOCAL_LOOPBACK,
+        max_connections=1,
+    )
+    locator = SecretLocator(ENVIRONMENT_PROVIDER, "database-fixture")
+    metadata = CredentialMetadata(
+        reference, CredentialCategory.DATABASE, str(profile_id), locator
+    )
+    access = SecretAccess(
+        "fixture-service", "connect", CredentialCategory.DATABASE, str(profile_id)
+    )
+    reads: list[str] = []
+
+    class Reader:
+        async def get(self, key: CredentialReference) -> CredentialMetadata | None:
+            return metadata if key == reference else None
+
+    class Policy:
+        async def allows(
+            self, request: SecretAccess, candidate: CredentialMetadata
+        ) -> bool:
+            return request == access and candidate == metadata
+
+    def read_secret(name: str) -> str | None:
+        reads.append(name)
+        return password
+
+    provider = EnvironmentSecretProvider(
+        {("database-fixture", 1): "FIXTURE_DB"}, read_secret
+    )
+    secrets = SecretManager(Reader(), Policy(), {ENVIRONMENT_PROVIDER: provider})
+
+    async def scenario() -> None:
+        engine = create_postgresql_engine(profile, secrets, access)
+        try:
+            assert engine.url.password is None
+            assert reads == []
+            health = await check_postgresql_health(engine)
+            assert health.server_version_num > 0
+            assert not health.read_only and not health.tls_active
+            assert health.schema == profile.schema
+            assert await check_postgresql_health(engine) == health
+            assert reads == ["FIXTURE_DB"]
+            await engine.dispose()
+            assert await check_postgresql_health(engine) == health
+            assert reads == ["FIXTURE_DB", "FIXTURE_DB"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:
