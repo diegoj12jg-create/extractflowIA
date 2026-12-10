@@ -6,8 +6,9 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from extractflowia.domain.entities import Entity, Project
+from extractflowia.domain.entities import Entity, EntityGroup, Project
 from extractflowia.domain.identity import (
+    EntityGroupId,
     EntityId,
     ProjectId,
     VariableDefinitionRef,
@@ -127,3 +128,13 @@ class ProjectRegistrationStore(Protocol):
     ) -> bool:
         """Create and audit a project, returning false for an identical retry."""
         ...
+
+
+class EntityGroupStore(Protocol):
+    async def create(
+        self, group: EntityGroup, *, actor: Principal, correlation_id: UUID
+    ) -> bool: ...
+
+    async def get(
+        self, project_id: ProjectId, group_id: EntityGroupId
+    ) -> EntityGroup | None: ...

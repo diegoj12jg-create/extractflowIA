@@ -48,6 +48,7 @@ from extractflowia.adapters.postgresql.connection import (
 from extractflowia.adapters.postgresql.credentials import (
     PostgreSQLCredentialMetadataStore,
 )
+from extractflowia.adapters.postgresql.entity_groups import PostgreSQLEntityGroups
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
@@ -116,6 +117,11 @@ from extractflowia.application.credentials import (
     VALIDATE_CREDENTIAL_METADATA,
     CredentialAdministration,
 )
+from extractflowia.application.entity_groups import (
+    CREATE_ENTITY_GROUP,
+    READ_ENTITY_GROUP,
+    EntityGroupAdministration,
+)
 from extractflowia.application.entity_import import (
     EntityColumnMapping,
     IdentifierColumn,
@@ -132,8 +138,14 @@ from extractflowia.application.roles import (
     role_change_permission,
 )
 from extractflowia.application.telemetry import TelemetryBuffer
-from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
+from extractflowia.domain.entities import (
+    Entity,
+    EntityGroup,
+    ExternalIdentifier,
+    Project,
+)
 from extractflowia.domain.identity import (
+    EntityGroupId,
     EntityId,
     EvidenceId,
     ExecutionId,
@@ -1096,6 +1108,89 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
             assert await work.projects.get(project.id) == project
             assert await work.projects.get(other.id) is None
             assert await work.entities.get(project.id, entity.id) == entity
+
+    _run_live_case(scenario)
+
+
+def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        now = datetime.now(UTC)
+        project = Project(ProjectId(uuid4()), "Groups fixture", now, now)
+        other = replace(project, id=ProjectId(uuid4()), name="Other fixture")
+        member = Entity(
+            EntityId(uuid4()), project.id, "Local member", "region", now, now
+        )
+        foreign_member = replace(member, id=EntityId(uuid4()), project_id=other.id)
+        async with PostgreSQLProjectPersistence(connection).transaction() as work:
+            await work.projects.add(project)
+            await work.projects.add(other)
+            await work.entities.add(member)
+            await work.entities.add(foreign_member)
+
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        store = await PostgreSQLEntityGroups.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        audit = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        role = Role(
+            "entity-group-fixture", frozenset({CREATE_ENTITY_GROUP, READ_ENTITY_GROUP})
+        )
+        assert await grants.grant(
+            RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        operations = EntityGroupAdministration(
+            AuthorizationService((role,), grants), store, audit
+        )
+        group = EntityGroup(
+            EntityGroupId(uuid4()), project.id, "Review cohort", frozenset({member.id})
+        )
+        invalid = replace(group, members=frozenset({member.id, foreign_member.id}))
+        correlation = uuid4()
+        with pytest.raises(PersistenceConstraintViolation):
+            await operations.create(actor, invalid, correlation_id=correlation)
+        assert (
+            await operations.get(
+                actor, project.id, group.id, correlation_id=correlation
+            )
+            is None
+        )
+
+        assert await operations.create(actor, group, correlation_id=correlation)
+        assert not await operations.create(actor, group, correlation_id=correlation)
+        assert (
+            await operations.get(
+                actor, project.id, group.id, correlation_id=correlation
+            )
+            == group
+        )
+        assert await store.get(other.id, group.id) is None
+        with pytest.raises(AuthorizationDenied):
+            await operations.get(actor, other.id, group.id, correlation_id=correlation)
+        with pytest.raises(AuthorizationDenied):
+            await operations.create(
+                actor, replace(group, project_id=other.id), correlation_id=correlation
+            )
+
+        result = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(
+                security_audit_events.c.resource_id == group.id,
+                security_audit_events.c.correlation_id == correlation,
+            )
+        )
+        records = [tuple(row) for row in result]
+        assert len(records) == 3
+        assert set(records) == {
+            (SecurityAction.CREATE_ENTITY_GROUP, AuditOutcome.APPROVED),
+            (SecurityAction.CREATE_ENTITY_GROUP, AuditOutcome.DENIED),
+            (SecurityAction.READ_ENTITY_GROUP, AuditOutcome.DENIED),
+        }
 
     _run_live_case(scenario)
 

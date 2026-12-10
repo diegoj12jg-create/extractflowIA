@@ -60,3 +60,9 @@ class EntityGroup:
     project_id: ProjectId
     name: str
     members: frozenset[EntityId]
+
+    def __post_init__(self) -> None:
+        if not self.name.strip() or "\0" in self.name:
+            raise ValueError("An entity group requires a valid name")
+        if len(self.members) > 10_000:
+            raise ValueError("An entity group can contain at most 10000 members")

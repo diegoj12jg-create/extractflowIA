@@ -76,6 +76,36 @@ entity_external_identities = Table(
 )
 
 
+entity_groups = Table(
+    "entity_groups",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("project_id", Uuid, nullable=False),
+    Column("name", Text, nullable=False),
+    ForeignKeyConstraint(
+        ["project_id"], ["projects.id"], name="fk_entity_groups_project"
+    ),
+    UniqueConstraint("project_id", "id", name="uq_entity_groups_project_id"),
+)
+
+entity_group_members = Table(
+    "entity_group_members",
+    metadata,
+    Column("project_id", Uuid, primary_key=True),
+    Column("group_id", Uuid, primary_key=True),
+    Column("entity_id", Uuid, primary_key=True),
+    ForeignKeyConstraint(
+        ["project_id", "group_id"],
+        ["entity_groups.project_id", "entity_groups.id"],
+        name="fk_entity_group_members_group",
+    ),
+    ForeignKeyConstraint(
+        ["project_id", "entity_id"],
+        ["entities.project_id", "entities.id"],
+        name="fk_entity_group_members_entity",
+    ),
+)
+
 sessions = Table(
     "sessions",
     metadata,
