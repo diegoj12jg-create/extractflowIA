@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from secrets import token_hex
 from typing import BinaryIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from extractflowia.ports.artifacts import (
     ArtifactId,
@@ -32,8 +32,13 @@ class LocalArtifactStore:
         self._directory = directory
         self._max_bytes = max_bytes
 
-    def store(self, source: BinaryIO) -> ArtifactReference:
-        artifact_id = ArtifactId(uuid4())
+    def store(
+        self, source: BinaryIO, *, artifact_id: ArtifactId | None = None
+    ) -> ArtifactReference:
+        if artifact_id is None:
+            artifact_id = ArtifactId(uuid4())
+        elif not isinstance(artifact_id, UUID):
+            raise ValueError("Artifact identity must be a UUID")
         try:
             with (
                 self._open_directory() as directory,

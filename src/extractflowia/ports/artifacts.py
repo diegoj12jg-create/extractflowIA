@@ -3,8 +3,13 @@
 import re
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
 from typing import BinaryIO, NewType, Protocol
 from uuid import UUID
+
+from extractflowia.domain.identity import ProjectId
+from extractflowia.domain.temporal import timestamp_utc
 
 ArtifactId = NewType("ArtifactId", UUID)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -40,10 +45,71 @@ class ArtifactLimitExceeded(ValueError):
 class ArtifactStore(Protocol):
     """Stream artifacts. Asynchronous callers must use bounded I/O workers."""
 
-    def store(self, source: BinaryIO) -> ArtifactReference: ...
+    def store(
+        self, source: BinaryIO, *, artifact_id: ArtifactId | None = None
+    ) -> ArtifactReference: ...
 
     def open_verified(
         self, reference: ArtifactReference
     ) -> AbstractContextManager[BinaryIO]:
         """Expose a readable snapshot only after its size and digest are verified."""
         ...
+
+
+class ArtifactKind(StrEnum):
+    SOURCE_DOCUMENT = "source_document"
+    RETRIEVED_INFORMATION = "retrieved_information"
+    PROMPT = "prompt"
+    PROVIDER_RESPONSE = "provider_response"
+    INTERMEDIATE = "intermediate"
+    EVIDENCE = "evidence"
+    DATASET_EXPORT = "dataset_export"
+    REPORT = "report"
+    EXECUTION_LOG_ARCHIVE = "execution_log_archive"
+    MIGRATION_MANIFEST = "migration_manifest"
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactRecord:
+    """A persisted registration with an optional, verified content reference."""
+
+    id: ArtifactId
+    project_id: ProjectId
+    kind: ArtifactKind
+    media_type: str
+    store_name: str
+    created_at: datetime
+    reference: ArtifactReference | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, UUID) or not isinstance(self.project_id, UUID):
+            raise ValueError("Artifact and project identities must be UUIDs")
+        if (
+            not isinstance(self.kind, ArtifactKind)
+            or not self.media_type.strip()
+            or not self.store_name.strip()
+        ):
+            raise ValueError(
+                "An artifact requires a kind, media type and storage identifier"
+            )
+        if self.reference is not None and self.reference.id != self.id:
+            raise ValueError(
+                "The artifact reference must identify the registered artifact"
+            )
+        object.__setattr__(self, "created_at", timestamp_utc(self.created_at))
+
+
+class ArtifactCatalog(Protocol):
+    async def stage(self, record: ArtifactRecord) -> None:
+        """Persist a registration before writing its content."""
+        ...
+
+    async def confirm(
+        self, project_id: ProjectId, reference: ArtifactReference
+    ) -> bool:
+        """Publish the verified reference only if its registration is still pending."""
+        ...
+
+    async def find(
+        self, project_id: ProjectId, artifact_id: ArtifactId
+    ) -> ArtifactRecord | None: ...

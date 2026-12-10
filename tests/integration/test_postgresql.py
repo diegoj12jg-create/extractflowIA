@@ -4,7 +4,9 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from hashlib import sha256
+from io import BytesIO
 from os import getenv
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +20,8 @@ from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
+from extractflowia.adapters.local_artifacts import LocalArtifactStore
+from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
@@ -25,6 +29,7 @@ from extractflowia.adapters.postgresql.login import (
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
 from extractflowia.adapters.postgresql.roles import PostgreSQLRoleGrantStore
 from extractflowia.adapters.postgresql.schema import (
+    artifact_records,
     login_attempts,
     role_grants,
     security_audit_events,
@@ -35,6 +40,7 @@ from extractflowia.application.accounts import (
     ENABLE_ACCOUNT,
     AccountAdministration,
 )
+from extractflowia.application.artifacts import ArtifactRegistration
 from extractflowia.application.roles import (
     RoleAdministration,
     RoleChange,
@@ -42,6 +48,13 @@ from extractflowia.application.roles import (
 )
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
+from extractflowia.ports.artifacts import (
+    ArtifactId,
+    ArtifactKind,
+    ArtifactLimitExceeded,
+    ArtifactRecord,
+    ArtifactReference,
+)
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
@@ -507,6 +520,70 @@ async def _delegation_roundtrip(connection: AsyncConnection) -> None:
 def test_live_postgresql_transactions(
     case: Callable[[AsyncConnection], Awaitable[None]],
 ) -> None:
+    _run_live_case(case)
+
+
+def test_live_postgresql_artifact_registration(tmp_path: Path) -> None:
+    _run_live_case(partial(_artifact_roundtrip, directory=tmp_path))
+
+
+async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    first = Project(ProjectId(uuid4()), "Artifact project", now, now)
+    second = Project(ProjectId(uuid4()), "Other artifact project", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(first)
+        await work.projects.add(second)
+
+    catalog = PostgreSQLArtifactCatalog(connection)
+    root = directory / "artifact-store"
+    root.mkdir(mode=0o700)
+    store = LocalArtifactStore(root, max_bytes=32)
+    registration = ArtifactRegistration(
+        catalog, store, "fixture-store", max_concurrent_writes=1
+    )
+    payload = b"source artifact fixture"
+    ready = await registration.register(
+        first.id, ArtifactKind.SOURCE_DOCUMENT, "text/plain", BytesIO(payload)
+    )
+    assert ready.reference is not None
+    assert ready.reference.sha256 == sha256(payload).hexdigest()
+    assert await catalog.find(first.id, ready.id) == ready
+    assert await catalog.find(second.id, ready.id) is None
+    with store.open_verified(ready.reference) as stream:
+        assert stream.read() == payload
+    assert not await catalog.confirm(
+        first.id, replace(ready.reference, sha256="0" * 64)
+    )
+
+    pending = ArtifactRecord(
+        ArtifactId(uuid4()),
+        first.id,
+        ArtifactKind.PROMPT,
+        "text/plain",
+        "fixture-store",
+        now,
+    )
+    await catalog.stage(pending)
+    candidate = ArtifactReference(pending.id, 0, sha256(b"").hexdigest())
+    assert not await catalog.confirm(second.id, candidate)
+    assert await catalog.find(first.id, pending.id) == pending
+
+    with pytest.raises(ArtifactLimitExceeded):
+        await registration.register(
+            first.id, ArtifactKind.PROVIDER_RESPONSE, "text/plain", BytesIO(b"x" * 33)
+        )
+    failed = await connection.scalar(
+        select(artifact_records.c.id).where(
+            artifact_records.c.kind == ArtifactKind.PROVIDER_RESPONSE.value,
+            artifact_records.c.sha256.is_(None),
+        )
+    )
+    assert failed is not None
+    assert [path.name for path in root.iterdir()] == [ready.id.hex]
+
+
+def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:
     raw = getenv(_TEST_URL)
     if not raw:
         pytest.skip(f"Set {_TEST_URL} to a dedicated local PostgreSQL test database")

@@ -1,6 +1,7 @@
 """PostgreSQL metadata for operational records."""
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -156,4 +157,23 @@ Index(
     role_grants.c.project_id,
     unique=True,
     postgresql_where=text("revoked_at IS NULL AND project_id IS NOT NULL"),
+)
+
+
+artifact_records = Table(
+    "artifact_records",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("project_id", Uuid, ForeignKey("projects.id"), nullable=False, index=True),
+    Column("kind", Text, nullable=False),
+    Column("media_type", Text, nullable=False),
+    Column("store_name", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("size_bytes", BigInteger),
+    Column("sha256", Text),
+    CheckConstraint(
+        "(size_bytes IS NULL) = (sha256 IS NULL)", name="ck_artifact_reference_pair"
+    ),
+    CheckConstraint("size_bytes >= 0", name="ck_artifact_reference_size"),
+    CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_artifact_reference_sha256"),
 )
