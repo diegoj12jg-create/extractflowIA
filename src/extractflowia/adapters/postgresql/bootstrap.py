@@ -10,7 +10,11 @@ from extractflowia.security.credentials import SecretAccess
 from extractflowia.security.secrets import SecretManager
 
 from .artifacts import PostgreSQLArtifactCatalog
-from .connection import PostgreSQLConnectionProfile, create_postgresql_engine
+from .connection import (
+    PostgreSQLConnectionProfile,
+    PostgreSQLVersionRange,
+    create_postgresql_engine,
+)
 from .projects import PostgreSQLProjectPersistence
 from .variable_results import PostgreSQLVariableResultRepository
 
@@ -29,9 +33,10 @@ async def open_postgresql_research_storage(
     access: SecretAccess,
     *,
     revision: str,
+    versions: PostgreSQLVersionRange | None = None,
 ) -> AsyncIterator[ResearchStorage]:
     """Expose repositories within the context after their workload checks pass."""
-    engine = create_postgresql_engine(profile, secrets, access)
+    engine = create_postgresql_engine(profile, secrets, access, versions=versions)
     try:
         projects = await PostgreSQLProjectPersistence.open(
             engine, schema=profile.schema, revision=revision

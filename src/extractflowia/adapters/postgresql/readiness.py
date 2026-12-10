@@ -11,7 +11,11 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.pool import QueuePool
 
-from extractflowia.adapters.postgresql.connection import PostgreSQLHealth, _read_health
+from extractflowia.adapters.postgresql.connection import (
+    PostgreSQLHealth,
+    UnsupportedPostgreSQLVersion,
+    _read_health,
+)
 from extractflowia.ports.persistence import (
     PersistenceUnavailable,
     StorageCapability,
@@ -63,6 +67,7 @@ class ReadinessIssue(StrEnum):
     SCHEMA_MISMATCH = "schema_mismatch"
     READ_ONLY = "read_only"
     REVISION_MISMATCH = "revision_mismatch"
+    SERVER_VERSION_MISMATCH = "server_version_mismatch"
     TABLE_UNAVAILABLE = "table_unavailable"
     PRIVILEGE_MISSING = "privilege_missing"
     POOL_TIMEOUT = "pool_timeout"
@@ -148,6 +153,8 @@ async def check_postgresql_bind_readiness(
                 await require_postgresql_readiness(connection, requirement)
         else:
             await require_postgresql_readiness(bind, requirement)
+    except UnsupportedPostgreSQLVersion:
+        raise PostgreSQLNotReady(ReadinessIssue.SERVER_VERSION_MISMATCH) from None
     except PoolTimeout:
         raise PostgreSQLNotReady(ReadinessIssue.POOL_TIMEOUT) from None
     except SQLAlchemyError:

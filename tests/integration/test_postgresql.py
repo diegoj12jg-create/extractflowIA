@@ -40,6 +40,7 @@ from extractflowia.adapters.postgresql.audit import PostgreSQLSecurityAuditReade
 from extractflowia.adapters.postgresql.bootstrap import open_postgresql_research_storage
 from extractflowia.adapters.postgresql.connection import (
     PostgreSQLTransport,
+    PostgreSQLVersionRange,
     check_postgresql_health,
     create_postgresql_engine,
 )
@@ -2002,8 +2003,27 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
         try:
             async with _committed_test_schema(fixture_engine) as schema:
                 ready_profile = replace(profile, schema=schema)
+                version = health.server_version_num
+                rejected_version = PostgreSQLVersionRange(version - 1, version)
+                with pytest.raises(PostgreSQLNotReady) as rejected:
+                    async with open_postgresql_research_storage(
+                        ready_profile,
+                        secrets,
+                        access,
+                        revision=_migration_head(),
+                        versions=rejected_version,
+                    ):
+                        pytest.fail(
+                            "An incompatible PostgreSQL server must not expose repositories"
+                        )
+                assert rejected.value.issue is ReadinessIssue.SERVER_VERSION_MISMATCH
+
                 async with open_postgresql_research_storage(
-                    ready_profile, secrets, access, revision=_migration_head()
+                    ready_profile,
+                    secrets,
+                    access,
+                    revision=_migration_head(),
+                    versions=PostgreSQLVersionRange(version, version + 1),
                 ) as storage:
                     now = datetime.now(UTC)
                     project = Project(ProjectId(uuid4()), "Bootstrap fixture", now, now)

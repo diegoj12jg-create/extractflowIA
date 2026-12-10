@@ -18,6 +18,7 @@ from cryptography.x509.oid import NameOID
 from extractflowia.adapters.postgresql.connection import (
     PostgreSQLConnectionProfile,
     PostgreSQLTransport,
+    PostgreSQLVersionRange,
     _connection_options,
     create_postgresql_engine,
 )
@@ -175,3 +176,14 @@ def test_postgresql_tls_verifies_server_identity_before_protocol_startup(
             assert startup == []
 
     asyncio.run(scenario())
+
+
+def test_postgresql_version_range_includes_only_configured_versions() -> None:
+    versions = PostgreSQLVersionRange(170000, 180000)
+    assert versions.allows(170000)
+    assert versions.allows(170012)
+    assert not versions.allows(169999)
+    assert not versions.allows(180000)
+    for bounds in ((0, 170000), (180000, 170000), (170000, 170000), (True, 170000)):
+        with pytest.raises(ValueError, match="version range"):
+            PostgreSQLVersionRange(*bounds)

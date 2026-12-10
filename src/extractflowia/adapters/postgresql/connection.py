@@ -99,8 +99,35 @@ class PostgreSQLHealth:
     schema: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class PostgreSQLVersionRange:
+    """Accept PostgreSQL server_version_num values in a half-open interval."""
+
+    minimum: int
+    maximum_exclusive: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.minimum) is not int
+            or type(self.maximum_exclusive) is not int
+            or not 0 < self.minimum < self.maximum_exclusive
+        ):
+            raise ValueError("Invalid PostgreSQL server version range")
+
+    def allows(self, server_version: int) -> bool:
+        return self.minimum <= server_version < self.maximum_exclusive
+
+
+class UnsupportedPostgreSQLVersion(PersistenceUnavailable):
+    """The server version is outside the configured compatibility range."""
+
+
 def create_postgresql_engine(
-    profile: PostgreSQLConnectionProfile, secrets: SecretManager, access: SecretAccess
+    profile: PostgreSQLConnectionProfile,
+    secrets: SecretManager,
+    access: SecretAccess,
+    *,
+    versions: PostgreSQLVersionRange | None = None,
 ) -> AsyncEngine:
     """Resolve each new connection's credential without embedding it in the engine URL."""
     if access.category is not CredentialCategory.DATABASE or access.service_id != str(
@@ -116,12 +143,22 @@ def create_postgresql_engine(
                 secret = await secrets.resolve_active(profile.credential.id, access)
             else:
                 secret = await secrets.resolve(profile.credential, access)
-            return await psycopg.AsyncConnection.connect(
+            connection = await psycopg.AsyncConnection.connect(
                 password=secret.reveal().decode("utf-8"), **_connection_options(profile)
             )
         except Exception:
             # Driver or secret provider failures can include connection details.
             pass
+        else:
+            if versions is None or versions.allows(connection.info.server_version):
+                return connection
+            try:
+                await connection.close()
+            except Exception:
+                pass
+            raise UnsupportedPostgreSQLVersion(
+                "PostgreSQL server version is outside the configured range"
+            ) from None
         raise PersistenceUnavailable("PostgreSQL connection could not be established")
 
     return create_async_engine(
@@ -141,6 +178,8 @@ async def check_postgresql_health(engine: AsyncEngine) -> PostgreSQLHealth:
     try:
         async with engine.connect() as connection:
             return await _read_health(connection)
+    except UnsupportedPostgreSQLVersion:
+        raise
     except Exception:
         pass
     raise PersistenceUnavailable("PostgreSQL health could not be established")
