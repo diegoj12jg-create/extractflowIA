@@ -17,7 +17,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
@@ -186,10 +186,14 @@ def _local_test_url(raw: str) -> URL:
     )
 
 
-def _upgrade(connection: Connection) -> None:
+def _migration_config(connection: Connection) -> Config:
     config = Config(str(_ROOT / "alembic.ini"))
     config.attributes["connection"] = connection
-    command.upgrade(config, "head")
+    return config
+
+
+def _upgrade(connection: Connection, revision: str = "head") -> None:
+    command.upgrade(_migration_config(connection), revision)
 
 
 @pytest.mark.parametrize(
@@ -1310,7 +1314,7 @@ def test_live_postgresql_preserves_versioned_variable_results() -> None:
         schema = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(schema, str)
         store = await PostgreSQLVariableResultRepository.open(
-            connection, schema=schema, revision=_migration_head()
+            connection, schema=schema, revision="0011"
         )
         result = VariableResult(
             id=VariableResultId(UUID(int=10)),
@@ -1396,7 +1400,52 @@ def test_live_postgresql_preserves_versioned_variable_results() -> None:
                 project.id, entity.id, result.definition, limit=0
             )
 
-    _run_live_case(scenario)
+        await _verify_variable_result_index_roundtrip(
+            connection, store, project.id, result, subsequent
+        )
+
+    _run_live_case(scenario, revision="0011")
+
+
+async def _verify_variable_result_index_roundtrip(
+    connection: AsyncConnection,
+    store: PostgreSQLVariableResultRepository,
+    project_id: ProjectId,
+    first: VariableResult,
+    second: VariableResult,
+) -> None:
+    def index_columns(sync_connection: Connection) -> tuple[str | None, ...]:
+        indexes = inspect(sync_connection).get_indexes("variable_results")
+        return next(
+            tuple(index["column_names"])
+            for index in indexes
+            if index["name"] == "ix_variable_results_project_entity_definition"
+        )
+
+    def downgrade(sync_connection: Connection) -> None:
+        command.downgrade(_migration_config(sync_connection), "0010")
+
+    scope = ("project_id", "entity_id", "variable_id", "variable_version")
+    await connection.run_sync(downgrade)
+    assert await connection.run_sync(index_columns) == scope
+    assert (
+        await connection.scalar(text("SELECT version_num FROM alembic_version"))
+        == "0010"
+    )
+    assert await store.get(project_id, first.id) == first
+    assert await store.get(project_id, second.id) == second
+
+    await connection.run_sync(_upgrade, "0011")
+    assert await connection.run_sync(index_columns) == (*scope, "id")
+    assert (
+        await connection.scalar(text("SELECT version_num FROM alembic_version"))
+        == "0011"
+    )
+    page = await store.list_for_definition(
+        project_id, first.entity_id, first.definition, limit=2
+    )
+    assert page.items == (first, second)
+    assert page.next_cursor is None
 
 
 def _migration_head() -> str:
@@ -1407,7 +1456,9 @@ def _migration_head() -> str:
     return head
 
 
-def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:
+def _run_live_case(
+    case: Callable[[AsyncConnection], Awaitable[None]], *, revision: str = "head"
+) -> None:
     raw = getenv(_TEST_URL)
     if not raw:
         pytest.skip(f"Set {_TEST_URL} to a dedicated local PostgreSQL test database")
@@ -1437,7 +1488,7 @@ def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:
                     await connection.scalar(text("SELECT current_schema()"))
                     == namespace
                 )
-                await connection.run_sync(_upgrade)
+                await connection.run_sync(_upgrade, revision)
 
                 await case(connection)
                 await isolation.rollback()
