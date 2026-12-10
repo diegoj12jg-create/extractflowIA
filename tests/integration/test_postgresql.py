@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -36,6 +37,7 @@ from extractflowia.adapters.postgresql.artifact_retention import (
 )
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
 from extractflowia.adapters.postgresql.audit import PostgreSQLSecurityAuditReader
+from extractflowia.adapters.postgresql.bootstrap import open_postgresql_research_storage
 from extractflowia.adapters.postgresql.connection import (
     PostgreSQLTransport,
     check_postgresql_health,
@@ -739,13 +741,7 @@ def test_live_postgresql_recovers_pool_after_connection_loss() -> None:
 
 def test_live_postgresql_isolates_concurrent_project_writes() -> None:
     async def scenario(engine: AsyncEngine) -> None:
-        schema = "extractflowia_case_" + uuid4().hex
-        async with engine.begin() as setup:
-            await setup.execute(text(f'CREATE SCHEMA "{schema}"'))
-            await setup.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-            await setup.run_sync(_upgrade)
-
-        try:
+        async with _committed_test_schema(engine) as schema:
             async with engine.connect() as writer, engine.connect() as contender:
                 for connection in (writer, contender):
                     await connection.execute(text(f'SET search_path TO "{schema}"'))
@@ -789,9 +785,6 @@ def test_live_postgresql_isolates_concurrent_project_writes() -> None:
                 async with second.transaction() as work:
                     assert await work.projects.get(winner.id) == winner
                     assert await work.projects.get(losing_write.id) is None
-        finally:
-            async with engine.begin() as cleanup:
-                await cleanup.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
 
     _run_live_engine(scenario)
 
@@ -1887,6 +1880,39 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
         finally:
             await rotating.dispose()
 
+        with pytest.raises(PostgreSQLNotReady) as failure:
+            async with open_postgresql_research_storage(
+                profile, secrets, access, revision=_migration_head()
+            ):
+                pytest.fail("An unmigrated database must not expose repositories")
+        assert failure.value.issue is ReadinessIssue.TABLE_UNAVAILABLE
+
+        fixture_engine = create_postgresql_engine(profile, secrets, access)
+        try:
+            async with _committed_test_schema(fixture_engine) as schema:
+                ready_profile = replace(profile, schema=schema)
+                async with open_postgresql_research_storage(
+                    ready_profile, secrets, access, revision=_migration_head()
+                ) as storage:
+                    now = datetime.now(UTC)
+                    project = Project(ProjectId(uuid4()), "Bootstrap fixture", now, now)
+                    async with storage.projects.transaction() as work:
+                        await work.projects.add(project)
+                    async with storage.projects.transaction() as work:
+                        assert await work.projects.get(project.id) == project
+                    page = await storage.artifacts.inventory(
+                        project.id, "fixture", limit=1
+                    )
+                    assert page.items == ()
+                    assert (
+                        await storage.variable_results.get(
+                            project.id, VariableResultId(uuid4())
+                        )
+                        is None
+                    )
+        finally:
+            await fixture_engine.dispose()
+
     asyncio.run(scenario())
 
 
@@ -2145,6 +2171,21 @@ def _run_live_case(
             await isolation.rollback()
 
     _run_live_engine(scenario)
+
+
+@asynccontextmanager
+async def _committed_test_schema(engine: AsyncEngine) -> AsyncIterator[str]:
+    schema = "extractflowia_case_" + uuid4().hex
+    async with engine.begin() as setup:
+        await setup.execute(text(f'CREATE SCHEMA "{schema}"'))
+        await setup.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        await setup.run_sync(_upgrade)
+
+    try:
+        yield schema
+    finally:
+        async with engine.begin() as cleanup:
+            await cleanup.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
 
 
 def _run_live_engine(case: Callable[[AsyncEngine], Awaitable[None]]) -> None:
