@@ -12,8 +12,10 @@ from uuid import UUID, uuid4
 from extractflowia.domain.identity import ProjectId
 from extractflowia.ports.artifacts import (
     ArtifactCatalog,
+    ArtifactCursor,
     ArtifactId,
     ArtifactIntegrityError,
+    ArtifactInventoryPage,
     ArtifactKind,
     ArtifactRecord,
     ArtifactReference,
@@ -40,6 +42,7 @@ INSPECT_ARTIFACT = Permission("artifact", "inspect")
 READ_ARTIFACT = Permission("artifact", "read")
 _READ_CHUNK_SIZE = 64 * 1024
 LIST_PENDING_ARTIFACTS = Permission("artifact", "list_pending")
+LIST_ARTIFACT_INVENTORY = Permission("artifact", "list_inventory")
 RECONCILE_ARTIFACT = Permission("artifact", "reconcile")
 
 
@@ -180,6 +183,13 @@ class ArtifactRegistration:
             project_id, self._store_name, before=before, limit=limit
         )
 
+    async def inventory(
+        self, project_id: ProjectId, *, limit: int, after: ArtifactCursor | None = None
+    ) -> ArtifactInventoryPage:
+        return await self._catalog.inventory(
+            project_id, self._store_name, limit=limit, after=after
+        )
+
     async def _take_slot(self) -> None:
         if self._slots.locked():
             raise ArtifactUnavailable("Artifact I/O capacity is exhausted")
@@ -307,6 +317,25 @@ class ArtifactOperations:
         return await self._registration.list_pending(
             project_id, before=before, limit=limit
         )
+
+    async def inventory(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        *,
+        limit: int,
+        correlation_id: UUID,
+        after: ArtifactCursor | None = None,
+    ) -> ArtifactInventoryPage:
+        await self._require(
+            actor,
+            project_id,
+            LIST_ARTIFACT_INVENTORY,
+            SecurityAction.LIST_ARTIFACT_INVENTORY,
+            correlation_id,
+            project_id,
+        )
+        return await self._registration.inventory(project_id, limit=limit, after=after)
 
     async def reconcile(
         self,

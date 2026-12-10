@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from sqlalchemy import RowMapping, insert, select, update
+from sqlalchemy import RowMapping, insert, select, tuple_, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -16,7 +16,11 @@ from sqlalchemy.ext.asyncio import (
 from extractflowia.domain.identity import ProjectId
 from extractflowia.domain.temporal import timestamp_utc
 from extractflowia.ports.artifacts import (
+    ArtifactCursor,
     ArtifactId,
+    ArtifactInventoryItem,
+    ArtifactInventoryPage,
+    ArtifactInventoryState,
     ArtifactKind,
     ArtifactRecord,
     ArtifactReference,
@@ -26,7 +30,7 @@ from extractflowia.ports.persistence import (
     PersistenceUnavailable,
 )
 
-from .schema import artifact_records
+from .schema import artifact_purges, artifact_records
 
 
 class PostgreSQLArtifactCatalog:
@@ -103,6 +107,50 @@ class PostgreSQLArtifactCatalog:
             )
             return tuple(_record(row, project_id) for row in result.mappings())
 
+    async def inventory(
+        self,
+        project_id: ProjectId,
+        store_name: str,
+        *,
+        limit: int,
+        after: ArtifactCursor | None = None,
+    ) -> ArtifactInventoryPage:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Artifact inventory limit must be between 1 and 1000")
+        query = (
+            select(
+                artifact_records,
+                artifact_purges.c.requested_at,
+                artifact_purges.c.completed_at,
+            )
+            .outerjoin(
+                artifact_purges, artifact_records.c.id == artifact_purges.c.artifact_id
+            )
+            .where(
+                artifact_records.c.project_id == project_id,
+                artifact_records.c.store_name == store_name,
+            )
+            .order_by(artifact_records.c.created_at, artifact_records.c.id)
+            .limit(limit + 1)
+        )
+        if after is not None:
+            query = query.where(
+                tuple_(artifact_records.c.created_at, artifact_records.c.id)
+                > tuple_(after.created_at, after.id)
+            )
+        async with self._transaction() as database:
+            result = await database.execute(query)
+            rows = result.mappings().all()
+            items = tuple(
+                ArtifactInventoryItem(_record(row, project_id), _inventory_state(row))
+                for row in rows[:limit]
+            )
+            cursor = None
+            if len(rows) > limit:
+                last = items[-1].record
+                cursor = ArtifactCursor(last.created_at, last.id)
+            return ArtifactInventoryPage(items, cursor)
+
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncSession]:
         error: Exception
@@ -139,3 +187,15 @@ def _record(row: RowMapping, project_id: ProjectId) -> ArtifactRecord:
         reference,
         row["retired_at"],
     )
+
+
+def _inventory_state(row: RowMapping) -> ArtifactInventoryState:
+    if row["completed_at"] is not None:
+        return ArtifactInventoryState.PURGED
+    if row["requested_at"] is not None:
+        return ArtifactInventoryState.PURGE_PENDING
+    if row["retired_at"] is not None:
+        return ArtifactInventoryState.RETIRED
+    if row["sha256"] is None:
+        return ArtifactInventoryState.PENDING
+    return ArtifactInventoryState.AVAILABLE

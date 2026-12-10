@@ -10,7 +10,7 @@ from io import BytesIO
 from os import getenv
 from pathlib import Path
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -51,6 +51,7 @@ from extractflowia.application.artifact_retirement import (
 )
 from extractflowia.application.artifacts import (
     INSPECT_ARTIFACT,
+    LIST_ARTIFACT_INVENTORY,
     READ_ARTIFACT,
     REGISTER_ARTIFACT,
     ArtifactOperations,
@@ -67,6 +68,7 @@ from extractflowia.ports.artifacts import (
     ArtifactHoldKind,
     ArtifactId,
     ArtifactIntegrityError,
+    ArtifactInventoryState,
     ArtifactKind,
     ArtifactLimitExceeded,
     ArtifactRecord,
@@ -896,6 +898,8 @@ async def _purge_roundtrip(connection: AsyncConnection, *, directory: Path) -> N
     )
     assert file.read_bytes() == payload
     assert await retire.retire(actor, project.id, record.id, correlation_id=correlation)
+    inventory = await catalog.inventory(project.id, "fixture-store", limit=5)
+    assert [item.state for item in inventory.items] == [ArtifactInventoryState.RETIRED]
 
     existing = SecurityAuditEvent(
         uuid4(),
@@ -925,12 +929,20 @@ async def _purge_roundtrip(connection: AsyncConnection, *, directory: Path) -> N
         project.id, record.id, "fixture-store", actor=actor, correlation_id=correlation
     )
     assert request == record.reference
+    inventory = await catalog.inventory(project.id, "fixture-store", limit=5)
+    assert [item.state for item in inventory.items] == [
+        ArtifactInventoryState.PURGE_PENDING
+    ]
+
     assert store.remove_verified(request)
     assert await purge.purge(actor, project.id, record.id, correlation_id=correlation)
     assert not await purge.purge(
         actor, project.id, record.id, correlation_id=correlation
     )
     assert not file.exists()
+    inventory = await catalog.inventory(project.id, "fixture-store", limit=5)
+    assert [item.state for item in inventory.items] == [ArtifactInventoryState.PURGED]
+
     saved = await catalog.find(project.id, record.id)
     assert (
         saved is not None
@@ -957,6 +969,78 @@ async def _purge_roundtrip(connection: AsyncConnection, *, directory: Path) -> N
         )
         is not None
     )
+
+
+def test_live_postgresql_artifact_inventory_is_scoped_and_paged(tmp_path: Path) -> None:
+    _run_live_case(partial(_artifact_inventory, directory=tmp_path))
+
+
+async def _artifact_inventory(connection: AsyncConnection, *, directory: Path) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Inventory fixture", now, now)
+    other = Project(ProjectId(uuid4()), "Other inventory fixture", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(project)
+        await work.projects.add(other)
+
+    root = directory / "inventory-store"
+    root.mkdir(mode=0o700)
+    storage = LocalArtifactStore(root, max_bytes=64)
+    catalog = PostgreSQLArtifactCatalog(connection)
+    first = ArtifactRecord(
+        ArtifactId(UUID(int=1)),
+        project.id,
+        ArtifactKind.REPORT,
+        "text/plain",
+        "fixture-store",
+        now,
+    )
+    second = replace(first, id=ArtifactId(UUID(int=2)))
+    third = replace(
+        first, id=ArtifactId(UUID(int=3)), created_at=now + timedelta(seconds=1)
+    )
+    other_store = replace(first, id=ArtifactId(UUID(int=4)), store_name="other")
+    other_project = replace(first, id=ArtifactId(UUID(int=5)), project_id=other.id)
+    for record in (third, second, first, other_store, other_project):
+        await catalog.stage(record)
+    verified = storage.store(BytesIO(b"verified fixture"), artifact_id=second.id)
+    assert await catalog.confirm(project.id, verified)
+
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    grants = PostgreSQLRoleGrantStore(connection)
+    role = Role("fixture-inventory-role", frozenset({LIST_ARTIFACT_INVENTORY}))
+    assert await grants.grant(
+        RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
+        actor=actor,
+        correlation_id=uuid4(),
+    )
+    registration = ArtifactRegistration(
+        catalog, storage, "fixture-store", max_concurrent_writes=1
+    )
+    operations = ArtifactOperations(
+        AuthorizationService((role,), grants),
+        registration,
+        PostgreSQLSecurityStore(connection),
+    )
+    correlation = uuid4()
+    with pytest.raises(AuthorizationDenied):
+        await operations.inventory(actor, other.id, limit=2, correlation_id=correlation)
+
+    page = await operations.inventory(
+        actor, project.id, limit=1, correlation_id=correlation
+    )
+    assert [(item.record.id, item.state) for item in page.items] == [
+        (first.id, ArtifactInventoryState.PENDING)
+    ]
+    assert page.next_cursor is not None and page.next_cursor.created_at == now
+    next_page = await operations.inventory(
+        actor, project.id, limit=2, correlation_id=correlation, after=page.next_cursor
+    )
+    assert [(item.record.id, item.state) for item in next_page.items] == [
+        (second.id, ArtifactInventoryState.AVAILABLE),
+        (third.id, ArtifactInventoryState.PENDING),
+    ]
+    assert next_page.next_cursor is None
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:

@@ -24,6 +24,7 @@ class SecurityAction(StrEnum):
     REQUEST_ARTIFACT_PURGE = "request_artifact_purge"
     COMPLETE_ARTIFACT_PURGE = "complete_artifact_purge"
     LIST_PENDING_ARTIFACTS = "list_pending_artifacts"
+    LIST_ARTIFACT_INVENTORY = "list_artifact_inventory"
     RECONCILE_ARTIFACT = "reconcile_artifact"
 
 

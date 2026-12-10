@@ -121,6 +121,37 @@ class ArtifactRecord:
             object.__setattr__(self, "retired_at", retired_at)
 
 
+class ArtifactInventoryState(StrEnum):
+    PENDING = "pending"
+    AVAILABLE = "available"
+    RETIRED = "retired"
+    PURGE_PENDING = "purge_pending"
+    PURGED = "purged"
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactCursor:
+    created_at: datetime
+    id: ArtifactId
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, UUID):
+            raise ValueError("Artifact cursor identity must be a UUID")
+        object.__setattr__(self, "created_at", timestamp_utc(self.created_at))
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactInventoryItem:
+    record: ArtifactRecord
+    state: ArtifactInventoryState
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactInventoryPage:
+    items: tuple[ArtifactInventoryItem, ...]
+    next_cursor: ArtifactCursor | None
+
+
 class ArtifactCatalog(Protocol):
     async def stage(self, record: ArtifactRecord) -> None:
         """Persist a registration before writing its content."""
@@ -140,6 +171,17 @@ class ArtifactCatalog(Protocol):
         self, project_id: ProjectId, store_name: str, *, before: datetime, limit: int
     ) -> tuple[ArtifactRecord, ...]:
         """Return a bounded prefix of unresolved registrations in stable chronological order."""
+        ...
+
+    async def inventory(
+        self,
+        project_id: ProjectId,
+        store_name: str,
+        *,
+        limit: int,
+        after: ArtifactCursor | None = None,
+    ) -> ArtifactInventoryPage:
+        """List a bounded, stable page for one project and store."""
         ...
 
 

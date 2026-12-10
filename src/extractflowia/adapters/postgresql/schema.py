@@ -180,6 +180,15 @@ artifact_records = Table(
 )
 
 
+Index(
+    "ix_artifact_records_inventory",
+    artifact_records.c.project_id,
+    artifact_records.c.store_name,
+    artifact_records.c.created_at,
+    artifact_records.c.id,
+)
+
+
 artifact_holds = Table(
     "artifact_holds",
     metadata,
