@@ -1,9 +1,15 @@
 from dataclasses import replace
 from decimal import Decimal
+from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
 
+from extractflowia.adapters.schema_snapshot import (
+    InvalidSchemaSnapshot,
+    export_schema_snapshot,
+    replay_schema_snapshot,
+)
 from extractflowia.application.schema_compiler import (
     SchemaCompilationError,
     SchemaCompilationIssue,
@@ -119,3 +125,24 @@ def test_schema_blocks_missing_cycle_and_empty_selection_without_adding_variable
             framework_version="v1",
         )
     assert empty.value.issue is SchemaCompilationIssue.EMPTY_SELECTION
+
+
+def test_snapshot_replays_without_plugins_and_rejects_changed_bytes() -> None:
+    base = replace(_definition(1), minimum_value=Decimal("0.120000000000000000123"))
+    plugin = _plugin(base)
+    schema = compile_schema(
+        _profile(plugin), ExecutionSelection(), (plugin,), framework_version="v1"
+    )
+    payload = export_schema_snapshot(schema)
+    replayed = replay_schema_snapshot(
+        payload, expected_integrity_id=schema.integrity_id
+    )
+    assert replayed == schema
+    tampered = payload.replace(b"Fixture", b"Changed", 1)
+    with pytest.raises(InvalidSchemaSnapshot, match="integrity"):
+        replay_schema_snapshot(tampered, expected_integrity_id=schema.integrity_id)
+    noncanonical = payload + b" "
+    with pytest.raises(InvalidSchemaSnapshot, match="structure"):
+        replay_schema_snapshot(
+            noncanonical, expected_integrity_id=sha256(noncanonical).hexdigest()
+        )

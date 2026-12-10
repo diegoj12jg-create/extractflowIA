@@ -87,22 +87,34 @@ def compile_schema(
         )
         sorter.done(*ready)
 
-    document = {
-        "schema_version": _SCHEMA_VERSION,
-        "framework_version": framework_version,
-        "plugins": [asdict(reference) for reference in selection.resolved_plugins],
-        "variables": [asdict(variable) for variable in ordered],
-    }
-    canonical = json.dumps(
-        document, default=_canonical_value, sort_keys=True, separators=(",", ":")
+    items = tuple(ordered)
+    canonical = canonical_schema_bytes(
+        _SCHEMA_VERSION, framework_version, selection.resolved_plugins, items
     )
     return UnifiedSchema(
         _SCHEMA_VERSION,
         framework_version,
         selection.resolved_plugins,
-        tuple(ordered),
-        sha256(canonical.encode("utf-8")).hexdigest(),
+        items,
+        sha256(canonical).hexdigest(),
     )
+
+
+def canonical_schema_bytes(
+    version: int,
+    framework_version: str,
+    plugins: tuple[PluginReference, ...],
+    variables: tuple[SelectedVariable, ...],
+) -> bytes:
+    document = {
+        "schema_version": version,
+        "framework_version": framework_version,
+        "plugins": [asdict(reference) for reference in plugins],
+        "variables": [asdict(variable) for variable in variables],
+    }
+    return json.dumps(
+        document, default=_canonical_value, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def _display_order(variable: SelectedVariable) -> tuple[bool, int, UUID]:
