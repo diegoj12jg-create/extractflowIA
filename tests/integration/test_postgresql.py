@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -657,6 +658,49 @@ def test_live_postgresql_rolls_back_timed_out_project_transaction() -> None:
         async with store.transaction() as work:
             assert await work.projects.get(interrupted.id) == interrupted
             assert await work.entities.get(interrupted.id, entity.id) == entity
+
+    _run_live_case(scenario)
+
+
+def test_live_postgresql_recovers_pool_after_connection_loss() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        backend = await connection.scalar(text("SELECT pg_catalog.pg_backend_pid()"))
+        store = await PostgreSQLProjectPersistence.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        project = Project(ProjectId(uuid4()), "Disconnected fixture project", now, now)
+        entity = Entity(EntityId(uuid4()), project.id, "Fixture", "region", now, now)
+
+        with pytest.raises(PersistenceUnavailable) as failure:
+            async with store.transaction() as work:
+                await work.projects.add(project)
+                await work.entities.add(entity)
+                assert await work.entities.get(project.id, entity.id) == entity
+                raw = await connection.get_raw_connection()
+                driver = raw.driver_connection
+                assert isinstance(driver, psycopg.AsyncConnection)
+                await driver.close()
+                await work.projects.get(project.id)
+
+        assert str(failure.value) == "PostgreSQL transaction could not complete"
+        assert failure.value.__suppress_context__
+        assert connection.invalidated
+
+        async with connection.engine.begin() as recovered:
+            new_backend = await recovered.scalar(
+                text("SELECT pg_catalog.pg_backend_pid()")
+            )
+            assert new_backend is not None and new_backend != backend
+            fixture_schema = await recovered.scalar(
+                text(
+                    "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname = :schema"
+                ),
+                {"schema": schema},
+            )
+            assert fixture_schema is None
 
     _run_live_case(scenario)
 
