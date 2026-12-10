@@ -93,6 +93,43 @@ class EntityImportProblem:
 class EntityImportPreview:
     candidates: tuple[EntityImportCandidate, ...]
     problems: tuple[EntityImportProblem, ...]
+    conflicting_candidates: tuple[EntityImportCandidate, ...] = ()
+
+    def select(self, rows: frozenset[int]) -> "EntityImportPreview":
+        """Require the operator to choose at most one claim per external identity."""
+        if not rows or any(type(row) is not int or row < 1 for row in rows):
+            raise InvalidEntityImport(
+                "Entity import selection requires positive row numbers"
+            )
+        selected = tuple(
+            sorted(
+                (
+                    item
+                    for item in (*self.candidates, *self.conflicting_candidates)
+                    if item.row_number in rows
+                ),
+                key=lambda item: item.row_number,
+            )
+        )
+        if len(selected) != len(rows) or {item.row_number for item in selected} != rows:
+            raise InvalidEntityImport(
+                "An entity import selection contains unavailable rows"
+            )
+        identifiers = [
+            identifier
+            for item in selected
+            for identifier in set(item.draft.external_ids)
+        ]
+        if len(set(identifiers)) != len(identifiers):
+            raise InvalidEntityImport(
+                "Selected entity rows still have duplicate identifiers"
+            )
+        return EntityImportPreview(
+            selected,
+            tuple(
+                problem for problem in self.problems if problem.row_number not in rows
+            ),
+        )
 
 
 def preview_entity_rows(
@@ -141,10 +178,12 @@ def preview_entity_rows(
         )
 
     candidates: list[EntityImportCandidate] = []
+    conflicting: list[EntityImportCandidate] = []
     for candidate in drafts:
         if any(
             identifiers[identifier] > 1 for identifier in candidate.draft.external_ids
         ):
+            conflicting.append(candidate)
             problems.append(
                 EntityImportProblem(
                     candidate.row_number, EntityImportIssue.DUPLICATE_IDENTIFIER
@@ -153,7 +192,9 @@ def preview_entity_rows(
         else:
             candidates.append(candidate)
     return EntityImportPreview(
-        tuple(candidates), tuple(sorted(problems, key=lambda item: item.row_number))
+        tuple(candidates),
+        tuple(sorted(problems, key=lambda item: item.row_number)),
+        tuple(conflicting),
     )
 
 

@@ -72,3 +72,24 @@ def test_csv_preview_enforces_row_and_byte_limits() -> None:
     assert (
         len(preview_entity_csv(BytesIO(document), MAPPING, max_rows=2).candidates) == 2
     )
+
+
+def test_operator_can_choose_one_duplicate_without_selecting_invalid_rows() -> None:
+    preview = preview_entity_csv(
+        BytesIO(
+            b"subject,category,external,secondary\n"
+            b"First,region,001,\n"
+            b"Second,region,001,\n"
+            b"Invalid,,002,\n"
+            b"Unselected,region,003,\n"
+        ),
+        MAPPING,
+    )
+    assert [row.row_number for row in preview.conflicting_candidates] == [2, 3]
+    selected = preview.select(frozenset({3}))
+    assert [row.draft.name for row in selected.candidates] == ["Second"]
+    assert [issue.row_number for issue in selected.problems] == [2, 4]
+    with pytest.raises(InvalidEntityImport, match="duplicate identifiers"):
+        preview.select(frozenset({2, 3}))
+    with pytest.raises(InvalidEntityImport, match="unavailable rows"):
+        preview.select(frozenset({4}))

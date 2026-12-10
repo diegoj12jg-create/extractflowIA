@@ -1031,6 +1031,24 @@ def test_live_csv_confirmation_registers_valid_rows_once_and_audits_writes() -> 
             )
         )
         assert approvals == 1
+        duplicated = preview_entity_csv(
+            BytesIO(b"name,type,identity\nFirst,region,E-5\nSecond,region,E-5\n"),
+            mapping,
+        )
+        resolved = await confirmation.confirm(
+            actor,
+            project.id,
+            duplicated,
+            registration_id=uuid4(),
+            correlation_id=correlation,
+            selected_rows=frozenset({3}),
+        )
+        assert len(resolved.rows) == 1
+        allowed = resolved.rows[0]
+        assert allowed.row_number == 3 and allowed.entity_id is not None
+        async with projects.transaction() as work:
+            selected = await work.entities.get(project.id, allowed.entity_id)
+            assert selected is not None and selected.name == "Second"
 
     _run_live_case(scenario)
 

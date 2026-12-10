@@ -62,9 +62,12 @@ class EntityImportConfirmation:
         *,
         registration_id: UUID,
         correlation_id: UUID,
+        selected_rows: frozenset[int] | None = None,
     ) -> EntityRegistrationReport:
         """Use the same registration ID when retrying a confirmed preview."""
         await self._require(actor, project_id, correlation_id)
+        if selected_rows is not None:
+            preview = preview.select(selected_rows)
         row_numbers = [item.row_number for item in preview.candidates]
         row_numbers.extend(item.row_number for item in preview.problems)
         if any(type(number) is not int or number < 1 for number in row_numbers) or (
