@@ -20,6 +20,7 @@ class SecurityAction(StrEnum):
     REGISTER_ARTIFACT = "register_artifact"
     INSPECT_ARTIFACT = "inspect_artifact"
     READ_ARTIFACT = "read_artifact"
+    RETIRE_ARTIFACT = "retire_artifact"
     LIST_PENDING_ARTIFACTS = "list_pending_artifacts"
     RECONCILE_ARTIFACT = "reconcile_artifact"
 

@@ -95,7 +95,11 @@ class ArtifactRegistration:
     ) -> ArtifactRecord:
         """Confirm interrupted content against a reference from an authorized, trusted source."""
         record = await self._catalog.find(project_id, expected.id)
-        if record is None or record.store_name != self._store_name:
+        if (
+            record is None
+            or record.store_name != self._store_name
+            or record.retired_at is not None
+        ):
             raise ArtifactUnavailable("Artifact registration is unavailable")
         if record.reference is not None and record.reference != expected:
             raise ArtifactIntegrityError(
@@ -114,6 +118,7 @@ class ArtifactRegistration:
             current is not None
             and current.store_name == self._store_name
             and current.reference == expected
+            and current.retired_at is None
         ):
             return current
         raise ArtifactUnavailable("Artifact registration could not be confirmed")
@@ -132,7 +137,7 @@ class ArtifactRegistration:
         self, project_id: ProjectId, artifact_id: ArtifactId, destination: BinaryIO
     ) -> ArtifactReference:
         record = await self.find(project_id, artifact_id)
-        if record is None or record.reference is None:
+        if record is None or record.reference is None or record.retired_at is not None:
             raise ArtifactUnavailable("Confirmed artifact content is unavailable")
         await self._take_slot()
         cancelled = Event()

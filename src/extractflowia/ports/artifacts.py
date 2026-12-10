@@ -42,6 +42,16 @@ class ArtifactIntegrityError(ValueError):
     """The stored artifact is missing or differs from its trusted reference."""
 
 
+class ArtifactRetained(PermissionError):
+    """A protected artifact is still required by an active retention hold."""
+
+
+class ArtifactHoldKind(StrEnum):
+    EXECUTION = "execution"
+    HISTORY = "history"
+    RECOVERY = "recovery"
+
+
 class ArtifactLimitExceeded(ValueError):
     """The artifact exceeds the configured storage limit."""
 
@@ -84,6 +94,7 @@ class ArtifactRecord:
     store_name: str
     created_at: datetime
     reference: ArtifactReference | None = None
+    retired_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, UUID) or not isinstance(self.project_id, UUID):
@@ -101,6 +112,13 @@ class ArtifactRecord:
                 "The artifact reference must identify the registered artifact"
             )
         object.__setattr__(self, "created_at", timestamp_utc(self.created_at))
+        if self.retired_at is not None:
+            retired_at = timestamp_utc(self.retired_at)
+            if self.reference is None or retired_at < self.created_at:
+                raise ValueError(
+                    "Only a confirmed artifact can be retired after registration"
+                )
+            object.__setattr__(self, "retired_at", retired_at)
 
 
 class ArtifactCatalog(Protocol):

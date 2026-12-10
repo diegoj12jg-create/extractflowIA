@@ -38,7 +38,7 @@ class PostgreSQLArtifactCatalog:
         )
 
     async def stage(self, record: ArtifactRecord) -> None:
-        if record.reference is not None:
+        if record.reference is not None or record.retired_at is not None:
             raise ValueError("A staged artifact must not already be confirmed")
         async with self._transaction() as database:
             await database.execute(
@@ -62,6 +62,7 @@ class PostgreSQLArtifactCatalog:
                     artifact_records.c.id == reference.id,
                     artifact_records.c.project_id == project_id,
                     artifact_records.c.sha256.is_(None),
+                    artifact_records.c.retired_at.is_(None),
                 )
                 .values(size_bytes=reference.size_bytes, sha256=reference.sha256)
                 .returning(artifact_records.c.id)
@@ -95,6 +96,7 @@ class PostgreSQLArtifactCatalog:
                     artifact_records.c.store_name == store_name,
                     artifact_records.c.created_at < cutoff,
                     artifact_records.c.sha256.is_(None),
+                    artifact_records.c.retired_at.is_(None),
                 )
                 .order_by(artifact_records.c.created_at, artifact_records.c.id)
                 .limit(limit)
@@ -135,4 +137,5 @@ def _record(row: RowMapping, project_id: ProjectId) -> ArtifactRecord:
         row["store_name"],
         row["created_at"],
         reference,
+        row["retired_at"],
     )

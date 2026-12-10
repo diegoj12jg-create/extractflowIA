@@ -171,9 +171,23 @@ artifact_records = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("size_bytes", BigInteger),
     Column("sha256", Text),
+    Column("retired_at", DateTime(timezone=True)),
     CheckConstraint(
         "(size_bytes IS NULL) = (sha256 IS NULL)", name="ck_artifact_reference_pair"
     ),
     CheckConstraint("size_bytes >= 0", name="ck_artifact_reference_size"),
     CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_artifact_reference_sha256"),
+)
+
+
+artifact_holds = Table(
+    "artifact_holds",
+    metadata,
+    Column("artifact_id", Uuid, ForeignKey("artifact_records.id"), primary_key=True),
+    Column("holder_id", Uuid, primary_key=True),
+    Column("kind", Text, primary_key=True),
+    Column("released_at", DateTime(timezone=True)),
+    CheckConstraint(
+        "kind IN ('execution', 'history', 'recovery')", name="ck_artifact_holds_kind"
+    ),
 )

@@ -21,6 +21,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from extractflowia.adapters.local_artifacts import LocalArtifactStore
+from extractflowia.adapters.postgresql.artifact_retention import (
+    PostgreSQLArtifactRetention,
+)
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
@@ -40,6 +43,10 @@ from extractflowia.application.accounts import (
     ENABLE_ACCOUNT,
     AccountAdministration,
 )
+from extractflowia.application.artifact_retirement import (
+    RETIRE_ARTIFACT,
+    ArtifactRetirement,
+)
 from extractflowia.application.artifacts import (
     INSPECT_ARTIFACT,
     READ_ARTIFACT,
@@ -55,12 +62,14 @@ from extractflowia.application.roles import (
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.ports.artifacts import (
+    ArtifactHoldKind,
     ArtifactId,
     ArtifactIntegrityError,
     ArtifactKind,
     ArtifactLimitExceeded,
     ArtifactRecord,
     ArtifactReference,
+    ArtifactRetained,
     ArtifactUnavailable,
 )
 from extractflowia.ports.persistence import (
@@ -727,6 +736,116 @@ async def _artifact_reconciliation(
     ) == (older,)
     with pytest.raises(ArtifactIntegrityError):
         await recoverer.reconcile(project.id, replace(expected, sha256="0" * 64))
+
+
+def test_live_postgresql_protects_retained_artifacts(tmp_path: Path) -> None:
+    _run_live_case(partial(_retirement_roundtrip, directory=tmp_path))
+
+
+async def _retirement_roundtrip(
+    connection: AsyncConnection, *, directory: Path
+) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Retirement fixture", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(project)
+
+    root = directory / "retirement-store"
+    root.mkdir(mode=0o700)
+    catalog = PostgreSQLArtifactCatalog(connection)
+    store = LocalArtifactStore(root, max_bytes=64)
+    registration = ArtifactRegistration(
+        catalog, store, "fixture-store", max_concurrent_writes=1
+    )
+    payload = b"retained historical fixture"
+    record = await registration.register(
+        project.id, ArtifactKind.EVIDENCE, "text/plain", BytesIO(payload)
+    )
+    retention = PostgreSQLArtifactRetention(connection)
+    audit = PostgreSQLSecurityStore(connection)
+    grants = PostgreSQLRoleGrantStore(connection)
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    stranger = Principal(uuid4(), PrincipalKind.USER)
+    role = Role("fixture-retirer", frozenset({RETIRE_ARTIFACT}))
+    correlation = uuid4()
+    assert await grants.grant(
+        RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
+        actor=actor,
+        correlation_id=uuid4(),
+    )
+    service = ArtifactRetirement(
+        AuthorizationService((role,), grants), retention, audit
+    )
+    with pytest.raises(AuthorizationDenied):
+        await service.retire(
+            stranger, project.id, record.id, correlation_id=correlation
+        )
+    execution, recovery = uuid4(), uuid4()
+    assert await retention.hold(
+        project.id, record.id, execution, ArtifactHoldKind.EXECUTION
+    )
+    assert not await retention.hold(
+        project.id, record.id, execution, ArtifactHoldKind.EXECUTION
+    )
+    assert await retention.hold(
+        project.id, record.id, recovery, ArtifactHoldKind.RECOVERY
+    )
+    with pytest.raises(ArtifactRetained):
+        await service.retire(actor, project.id, record.id, correlation_id=correlation)
+    assert await retention.release(
+        project.id, record.id, execution, ArtifactHoldKind.EXECUTION
+    )
+    assert not await retention.release(
+        project.id, record.id, uuid4(), ArtifactHoldKind.RECOVERY
+    )
+    with pytest.raises(ArtifactRetained):
+        await service.retire(actor, project.id, record.id, correlation_id=correlation)
+    assert await retention.release(
+        project.id, record.id, recovery, ArtifactHoldKind.RECOVERY
+    )
+
+    existing = SecurityAuditEvent(
+        uuid4(),
+        datetime.now(UTC),
+        SecurityAction.AUTHENTICATE,
+        AuditOutcome.APPROVED,
+        uuid4(),
+        actor,
+    )
+    await audit.append(existing)
+    with patch(
+        "extractflowia.adapters.postgresql.artifact_retention.uuid4",
+        return_value=existing.id,
+    ):
+        with pytest.raises(PersistenceUnavailable):
+            await service.retire(
+                actor, project.id, record.id, correlation_id=correlation
+            )
+    assert await catalog.find(project.id, record.id) == record
+    assert await service.retire(
+        actor, project.id, record.id, correlation_id=correlation
+    )
+    assert not await service.retire(
+        actor, project.id, record.id, correlation_id=correlation
+    )
+    assert not await retention.hold(
+        project.id, record.id, execution, ArtifactHoldKind.EXECUTION
+    )
+    retired = await catalog.find(project.id, record.id)
+    assert retired is not None and retired.retired_at is not None
+    assert retired.reference == record.reference
+    assert (root / record.id.hex).read_bytes() == payload
+    output = BytesIO()
+    with pytest.raises(ArtifactUnavailable):
+        await registration.read(project.id, record.id, output)
+    assert output.getvalue() == b""
+    events = await connection.execute(
+        select(security_audit_events.c.outcome).where(
+            security_audit_events.c.correlation_id == correlation,
+            security_audit_events.c.resource_id == record.id,
+        )
+    )
+    assert sorted(events.scalars()) == ["approved", "denied", "denied", "denied"]
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:

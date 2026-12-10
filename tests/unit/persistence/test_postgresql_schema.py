@@ -26,6 +26,12 @@ def test_migrations_match_adapter_schema_without_contacting_database() -> None:
                 "ALTER TABLE security_audit_events ADD COLUMN resource_id UUID;" in sql
             )
             expected = expected.replace("resource_id UUID, ", "")
+        if table.name == "artifact_records":
+            assert (
+                "ALTER TABLE artifact_records ADD COLUMN retired_at TIMESTAMP WITH TIME ZONE;"
+                in sql
+            )
+            expected = expected.replace("retired_at TIMESTAMP WITH TIME ZONE, ", "")
         assert expected in sql
         for index in table.indexes:
             index_ddl = str(CreateIndex(index).compile(dialect=dialect))
