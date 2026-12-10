@@ -142,6 +142,10 @@ from extractflowia.application.entity_registration import (
     UPDATE_ENTITY,
     EntityImportConfirmation,
 )
+from extractflowia.application.execution_configuration_review import (
+    READ_EXTRACTION_CONFIGURATION,
+    ExecutionConfigurationReview,
+)
 from extractflowia.application.execution_preflight import (
     PREPARE_EXTRACTION,
     ExecutionPreflight,
@@ -1456,7 +1460,14 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         actor = Principal(uuid4(), PrincipalKind.USER)
         role = Role(
             "schema-snapshot-fixture",
-            frozenset({SAVE_SCHEMA_SNAPSHOT, READ_SCHEMA_SNAPSHOT, PREPARE_EXTRACTION}),
+            frozenset(
+                {
+                    SAVE_SCHEMA_SNAPSHOT,
+                    READ_SCHEMA_SNAPSHOT,
+                    PREPARE_EXTRACTION,
+                    READ_EXTRACTION_CONFIGURATION,
+                }
+            ),
         )
         assert await grants.grant(
             RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
@@ -1557,6 +1568,17 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             )
         )
         assert capture_events == 1
+        review = ExecutionConfigurationReview(
+            AuthorizationService((role,), grants), configurations, audit
+        )
+        recovered = await review.get(
+            actor, project.id, snapshot_id, correlation_id=correlation
+        )
+        assert recovered == prepared
+        assert await configurations.get(other.id, snapshot_id) is None
+        with pytest.raises(AuthorizationDenied):
+            await review.get(actor, other.id, snapshot_id, correlation_id=correlation)
+
         assert (
             await snapshots.get(
                 actor, project.id, schema.integrity_id, correlation_id=correlation

@@ -6,10 +6,22 @@ from uuid import UUID, uuid4
 from sqlalchemy import insert, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
+from extractflowia.adapters.schema_snapshot import replay_schema_snapshot
+from extractflowia.application.configuration_limits import (
+    ConfigurationLayer,
+    LimitAuthority,
+    LimitField,
+    ResolvedLimit,
+)
 from extractflowia.application.execution_preflight import PreparedExtraction
-from extractflowia.domain.identity import SnapshotId
+from extractflowia.domain.identity import EntityId, ProjectId, SnapshotId
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
@@ -21,7 +33,11 @@ from extractflowia.security.audit import (
 )
 from extractflowia.security.authorization import Principal
 
-from .schema import execution_configuration_entities, execution_configurations
+from .schema import (
+    execution_configuration_entities,
+    execution_configurations,
+    extraction_schema_snapshots,
+)
 from .security import security_audit_insert
 
 
@@ -43,7 +59,7 @@ class PostgreSQLExecutionConfigurations:
     ) -> bool:
         """Save once and reject any replay that would change the initial configuration."""
         if (
-            not prepared.entity_ids
+            not 1 <= len(prepared.entity_ids) <= 10_000
             or tuple(sorted(set(prepared.entity_ids))) != prepared.entity_ids
         ):
             raise ValueError(
@@ -64,7 +80,6 @@ class PostgreSQLExecutionConfigurations:
         ]
         columns = execution_configurations.c
         scope = (columns.project_id == project_id, columns.id == snapshot_id)
-        members = execution_configuration_entities.c
         try:
             async with self._sessions.begin() as session:
                 created = await session.scalar(
@@ -87,20 +102,13 @@ class PostgreSQLExecutionConfigurations:
                         select(execution_configurations).where(*scope)
                     )
                     current = result.mappings().one()
-                    rows = await session.execute(
-                        select(members.entity_id)
-                        .where(
-                            members.project_id == project_id,
-                            members.configuration_id == snapshot_id,
-                        )
-                        .order_by(members.entity_id)
-                    )
                     if (
                         current["schema_integrity_id"] == prepared.schema.integrity_id
                         and current["profile_id"] == prepared.profile_id
                         and current["profile_version"] == prepared.profile_version
                         and current["limits"] == limits
-                        and tuple(rows.scalars()) == prepared.entity_ids
+                        and await _member_ids(session, project_id, snapshot_id)
+                        == prepared.entity_ids
                     ):
                         return False
                     raise PersistenceConstraintViolation(
@@ -139,3 +147,92 @@ class PostgreSQLExecutionConfigurations:
             raise PersistenceUnavailable(
                 "Execution configuration could not be captured"
             ) from None
+
+    async def get(
+        self, project_id: ProjectId, snapshot_id: SnapshotId
+    ) -> PreparedExtraction | None:
+        configuration = execution_configurations.c
+        schemas = extraction_schema_snapshots.c
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    select(execution_configurations, schemas.payload)
+                    .join(
+                        extraction_schema_snapshots,
+                        (schemas.project_id == configuration.project_id)
+                        & (schemas.integrity_id == configuration.schema_integrity_id),
+                    )
+                    .where(
+                        configuration.project_id == project_id,
+                        configuration.id == snapshot_id,
+                    )
+                )
+                row = result.mappings().one_or_none()
+                if row is None:
+                    return None
+                entities = await _member_ids(session, project_id, snapshot_id)
+                if not entities:
+                    raise ValueError("Stored configuration has no entities")
+                return PreparedExtraction(
+                    project_id,
+                    entities,
+                    row["profile_id"],
+                    row["profile_version"],
+                    replay_schema_snapshot(
+                        row["payload"], expected_integrity_id=row["schema_integrity_id"]
+                    ),
+                    _read_limits(row["limits"]),
+                )
+        except (SQLAlchemyError, ValueError, KeyError, TypeError):
+            raise PersistenceUnavailable(
+                "Execution configuration could not be replayed"
+            ) from None
+
+
+async def _member_ids(
+    session: AsyncSession, project_id: ProjectId, snapshot_id: SnapshotId
+) -> tuple[EntityId, ...]:
+    members = execution_configuration_entities.c
+    rows = await session.execute(
+        select(members.entity_id)
+        .where(
+            members.project_id == project_id, members.configuration_id == snapshot_id
+        )
+        .order_by(members.entity_id)
+        .limit(10_001)
+    )
+    result = tuple(EntityId(row.entity_id) for row in rows)
+    if len(result) > 10_000:
+        raise PersistenceUnavailable("Stored configuration exceeds the entity limit")
+    return result
+
+
+def _read_limits(raw: object) -> tuple[ResolvedLimit, ...]:
+    if not isinstance(raw, list) or len(raw) != len(LimitField):
+        raise ValueError("Invalid configuration limit records")
+    limits: list[ResolvedLimit] = []
+    for field, entry in zip(LimitField, raw, strict=True):
+        if not isinstance(entry, dict) or entry.get("field") != field.value:
+            raise ValueError("Invalid configuration limit field")
+        value, maximum = entry["value"], entry["maximum"]
+        if (
+            type(value) is not int
+            or value < 1
+            or (maximum is not None and (type(maximum) is not int or maximum < value))
+        ):
+            raise ValueError("Invalid configuration limit value")
+        source = entry["source"]
+        enforced = entry["enforced_by"]
+        if not isinstance(source, str) or not isinstance(enforced, list):
+            raise ValueError("Invalid configuration limit provenance")
+        authorities = tuple(LimitAuthority(authority) for authority in enforced)
+        if len(set(authorities)) != len(authorities) or bool(authorities) != (
+            maximum is not None
+        ):
+            raise ValueError("Invalid configuration limit authorities")
+        limits.append(
+            ResolvedLimit(
+                field, value, ConfigurationLayer[source.upper()], maximum, authorities
+            )
+        )
+    return tuple(limits)

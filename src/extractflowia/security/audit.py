@@ -28,6 +28,7 @@ class SecurityAction(StrEnum):
     UPDATE_PROJECT = "update_project"
     PREPARE_EXTRACTION = "prepare_extraction"
     CAPTURE_EXTRACTION_CONFIGURATION = "capture_extraction_configuration"
+    READ_EXTRACTION_CONFIGURATION = "read_extraction_configuration"
     SAVE_SCHEMA_SNAPSHOT = "save_schema_snapshot"
     READ_SCHEMA_SNAPSHOT = "read_schema_snapshot"
     REGISTER_ENTITY = "register_entity"
