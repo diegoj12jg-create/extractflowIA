@@ -157,3 +157,12 @@ class EntityGroupStore(Protocol):
     async def get(
         self, project_id: ProjectId, group_id: EntityGroupId
     ) -> EntityGroup | None: ...
+
+    async def list_members(
+        self,
+        project_id: ProjectId,
+        group_id: EntityGroupId,
+        *,
+        limit: int,
+        after: EntityId | None = None,
+    ) -> EntityPage: ...

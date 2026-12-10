@@ -1147,26 +1147,39 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
         project = Project(ProjectId(uuid4()), "Groups fixture", now, now)
         other = replace(project, id=ProjectId(uuid4()), name="Other fixture")
         member = Entity(
-            EntityId(uuid4()), project.id, "Local member", "region", now, now
+            EntityId(UUID(int=1)), project.id, "Local member", "region", now, now
         )
+        second_member = replace(member, id=EntityId(UUID(int=3)), name="Second member")
         foreign_member = replace(member, id=EntityId(uuid4()), project_id=other.id)
         async with PostgreSQLProjectPersistence(connection).transaction() as work:
             await work.projects.add(project)
             await work.projects.add(other)
             await work.entities.add(member)
+            await work.entities.add(second_member)
             await work.entities.add(foreign_member)
 
         schema = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(schema, str)
         store = await PostgreSQLEntityGroups.open(
-            connection, schema=schema, revision=_migration_head(), editing=True
+            connection,
+            schema=schema,
+            revision=_migration_head(),
+            editing=True,
+            browse_members=True,
         )
         audit = PostgreSQLSecurityStore(connection)
         grants = PostgreSQLRoleGrantStore(connection)
         actor = Principal(uuid4(), PrincipalKind.USER)
         role = Role(
             "entity-group-fixture",
-            frozenset({CREATE_ENTITY_GROUP, READ_ENTITY_GROUP, UPDATE_ENTITY_GROUP}),
+            frozenset(
+                {
+                    CREATE_ENTITY_GROUP,
+                    READ_ENTITY_GROUP,
+                    UPDATE_ENTITY_GROUP,
+                    LIST_ENTITIES,
+                }
+            ),
         )
         assert await grants.grant(
             RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
@@ -1204,6 +1217,33 @@ def test_live_entity_groups_enforce_project_scoped_membership_and_permissions() 
         with pytest.raises(AuthorizationDenied):
             await operations.create(
                 actor, replace(group, project_id=other.id), correlation_id=correlation
+            )
+
+        collection = replace(
+            group,
+            id=EntityGroupId(uuid4()),
+            members=frozenset({member.id, second_member.id}),
+        )
+        page_correlation = uuid4()
+        assert await operations.create(
+            actor, collection, correlation_id=page_correlation
+        )
+        page = await operations.list_members(
+            actor, project.id, collection.id, correlation_id=page_correlation, limit=1
+        )
+        assert page.items == (member,) and page.next_cursor == member.id
+        tail = await operations.list_members(
+            actor,
+            project.id,
+            collection.id,
+            correlation_id=page_correlation,
+            limit=1,
+            after=page.next_cursor,
+        )
+        assert tail.items == (second_member,) and tail.next_cursor is None
+        with pytest.raises(AuthorizationDenied):
+            await operations.list_members(
+                actor, other.id, collection.id, correlation_id=page_correlation, limit=1
             )
 
         update_correlation = uuid4()

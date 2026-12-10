@@ -4,8 +4,8 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from extractflowia.domain.entities import EntityGroup
-from extractflowia.domain.identity import EntityGroupId, ProjectId
-from extractflowia.ports.persistence import EntityGroupStore
+from extractflowia.domain.identity import EntityGroupId, EntityId, ProjectId
+from extractflowia.ports.persistence import EntityGroupStore, EntityPage
 from extractflowia.security.audit import (
     AuditOutcome,
     SecurityAction,
@@ -20,6 +20,8 @@ from extractflowia.security.authorization import (
     Principal,
     ScopeKind,
 )
+
+from .entity_directory import LIST_ENTITIES
 
 CREATE_ENTITY_GROUP = Permission("entity_group", "create")
 UPDATE_ENTITY_GROUP = Permission("entity_group", "update")
@@ -89,6 +91,29 @@ class EntityGroupAdministration:
             correlation_id,
         )
         return await self._groups.get(project_id, group_id)
+
+    async def list_members(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        group_id: EntityGroupId,
+        *,
+        correlation_id: UUID,
+        limit: int,
+        after: EntityId | None = None,
+    ) -> EntityPage:
+        for permission in (READ_ENTITY_GROUP, LIST_ENTITIES):
+            await self._require(
+                actor,
+                permission,
+                project_id,
+                group_id,
+                SecurityAction.READ_ENTITY_GROUP,
+                correlation_id,
+            )
+        return await self._groups.list_members(
+            project_id, group_id, limit=limit, after=after
+        )
 
     async def _require(
         self,
