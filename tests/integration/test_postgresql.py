@@ -32,6 +32,10 @@ from extractflowia.adapters.environment_secrets import (
     ENVIRONMENT_PROVIDER,
     EnvironmentSecretProvider,
 )
+from extractflowia.adapters.extraction_profile_document import (
+    ExtractionProfileDocuments,
+    export_extraction_profile,
+)
 from extractflowia.adapters.local_artifacts import LocalArtifactStore
 from extractflowia.adapters.plugin_directory import LocalPluginDirectories
 from extractflowia.adapters.plugin_manifest_input import export_plugin_manifest
@@ -99,6 +103,7 @@ from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
 from extractflowia.adapters.postgresql.variable_results import (
     PostgreSQLVariableResultRepository,
 )
+from extractflowia.adapters.variable_definition_input import DefinitionInputFormat
 from extractflowia.application.accounts import (
     DISABLE_ACCOUNT,
     ENABLE_ACCOUNT,
@@ -1775,15 +1780,34 @@ def test_live_extraction_profile_versions_are_immutable_and_audited() -> None:
         )
         newer = replace(profile, version="v2", excluded_variables=frozenset())
         correlation = uuid4()
+        documents = ExtractionProfileDocuments(profiles)
+        payload = export_extraction_profile(profile)
         with pytest.raises(AuthorizationDenied):
-            await profiles.save(reader, profile, correlation_id=correlation)
+            await documents.import_profile(
+                reader,
+                BytesIO(payload),
+                input_format=DefinitionInputFormat.JSON,
+                correlation_id=correlation,
+            )
         assert (
             await profiles.get(
                 reader, profile.id, profile.version, correlation_id=correlation
             )
             is None
         )
-        assert await profiles.save(actor, profile, correlation_id=correlation)
+        assert await documents.import_profile(
+            actor,
+            BytesIO(payload),
+            input_format=DefinitionInputFormat.JSON,
+            correlation_id=correlation,
+        )
+        reference = ExtractionProfileReference(profile.id, profile.version)
+        assert (
+            await documents.export_profile(
+                reader, reference, correlation_id=correlation
+            )
+            == payload
+        )
         assert not await profiles.save(actor, profile, correlation_id=correlation)
         assert await profiles.save(actor, newer, correlation_id=correlation)
         with pytest.raises(PersistenceConstraintViolation):
@@ -1791,9 +1815,7 @@ def test_live_extraction_profile_versions_are_immutable_and_audited() -> None:
                 actor, replace(profile, name="Conflicting"), correlation_id=correlation
             )
         with pytest.raises(AuthorizationDenied):
-            await profiles.get(
-                actor, profile.id, profile.version, correlation_id=correlation
-            )
+            await documents.export_profile(actor, reference, correlation_id=correlation)
         for expected in (profile, newer):
             assert (
                 await profiles.get(
