@@ -2,9 +2,10 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -18,11 +19,18 @@ from sqlalchemy.ext.asyncio import (
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.ports.persistence import (
+    EntityRegistrationOutcome,
     PersistenceConstraintViolation,
     PersistenceUnavailable,
     ProjectUnitOfWork,
     StorageCapability,
 )
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+)
+from extractflowia.security.authorization import Principal
 
 from .readiness import (
     PostgreSQLReadinessRequirement,
@@ -30,7 +38,13 @@ from .readiness import (
     TablePrivilege,
     check_postgresql_bind_readiness,
 )
-from .schema import entities, entity_external_identities, projects
+from .schema import (
+    entities,
+    entity_external_identities,
+    projects,
+    security_audit_events,
+)
+from .security import security_audit_insert
 
 _PROJECT_PRIVILEGES = frozenset({TablePrivilege.SELECT, TablePrivilege.INSERT})
 
@@ -81,6 +95,103 @@ class PostgreSQLProjectPersistence:
         else:
             return
         raise error from None
+
+
+class PostgreSQLEntityRegistration:
+    def __init__(self, bind: AsyncEngine | AsyncConnection) -> None:
+        if bind.dialect.name != "postgresql":
+            raise ValueError("Entity registration requires PostgreSQL")
+        self._sessions = async_sessionmaker(
+            bind, close_resets_only=False, join_transaction_mode="create_savepoint"
+        )
+
+    @classmethod
+    async def open(
+        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+    ) -> "PostgreSQLEntityRegistration":
+        registration = cls(bind)
+        await check_postgresql_bind_readiness(
+            bind,
+            PostgreSQLReadinessRequirement(
+                schema,
+                revision,
+                (
+                    RequiredTableAccess(entities.name, _PROJECT_PRIVILEGES),
+                    RequiredTableAccess(
+                        entity_external_identities.name,
+                        frozenset({TablePrivilege.INSERT}),
+                    ),
+                    RequiredTableAccess(
+                        security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                    ),
+                ),
+            ),
+        )
+        return registration
+
+    async def register(
+        self, entity: Entity, *, actor: Principal, correlation_id: UUID
+    ) -> EntityRegistrationOutcome:
+        try:
+            async with self._sessions.begin() as session:
+                repository = _Entities(session)
+                existing = await repository.get(entity.project_id, entity.id)
+                if existing is not None:
+                    return _existing_registration(entity, existing)
+                try:
+                    await repository.add(entity)
+                except IntegrityError:
+                    raise _EntityRegistrationConflict from None
+                await session.execute(
+                    security_audit_insert(
+                        SecurityAuditEvent(
+                            uuid4(),
+                            datetime.now(UTC),
+                            SecurityAction.REGISTER_ENTITY,
+                            AuditOutcome.APPROVED,
+                            correlation_id,
+                            actor,
+                            entity.id,
+                        )
+                    )
+                )
+                return EntityRegistrationOutcome.CREATED
+        except _EntityRegistrationConflict:
+            # A concurrent retry may have committed the exact same registration.
+            return await self._resolve_conflict(entity)
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Entity registration could not complete"
+            ) from None
+
+    async def _resolve_conflict(self, entity: Entity) -> EntityRegistrationOutcome:
+        try:
+            async with self._sessions.begin() as session:
+                existing = await _Entities(session).get(entity.project_id, entity.id)
+                if existing is not None:
+                    return _existing_registration(entity, existing)
+                return EntityRegistrationOutcome.CONFLICT
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Entity registration could not be verified"
+            ) from None
+
+
+class _EntityRegistrationConflict(Exception):
+    """Roll back the entity write before resolving a conflicting claim."""
+
+
+def _existing_registration(
+    entity: Entity, existing: Entity
+) -> EntityRegistrationOutcome:
+    if (
+        existing.name == entity.name
+        and existing.entity_type == entity.entity_type
+        and existing.aliases == entity.aliases
+        and existing.external_ids == entity.external_ids
+    ):
+        return EntityRegistrationOutcome.ALREADY_CREATED
+    return EntityRegistrationOutcome.CONFLICT
 
 
 class _Projects:

@@ -4,6 +4,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
+from uuid import UUID
 
 from extractflowia.domain.entities import Entity, Project
 from extractflowia.domain.identity import (
@@ -13,6 +14,7 @@ from extractflowia.domain.identity import (
     VariableResultId,
 )
 from extractflowia.domain.results import VariableResult
+from extractflowia.security.authorization import Principal
 
 
 class PersistenceUnavailable(RuntimeError):
@@ -102,4 +104,18 @@ class VariableResultRepository(Protocol):
         after: VariableResultId | None = None,
     ) -> VariableResultPage:
         """Page within one scope in ascending result ID order."""
+        ...
+
+
+class EntityRegistrationOutcome(StrEnum):
+    CREATED = "created"
+    ALREADY_CREATED = "already_created"
+    CONFLICT = "conflict"
+
+
+class EntityRegistrationStore(Protocol):
+    async def register(
+        self, entity: Entity, *, actor: Principal, correlation_id: UUID
+    ) -> EntityRegistrationOutcome:
+        """Persist an entity and its mandatory audit event together."""
         ...

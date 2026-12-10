@@ -27,6 +27,7 @@ from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
+from extractflowia.adapters.csv_entity_import import preview_entity_csv
 from extractflowia.adapters.environment_secrets import (
     ENVIRONMENT_PROVIDER,
     EnvironmentSecretProvider,
@@ -55,7 +56,10 @@ from extractflowia.adapters.postgresql.profile_input import (
     ProfileInputFormat,
     read_postgresql_profile,
 )
-from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
+from extractflowia.adapters.postgresql.projects import (
+    PostgreSQLEntityRegistration,
+    PostgreSQLProjectPersistence,
+)
 from extractflowia.adapters.postgresql.readiness import (
     PostgreSQLNotReady,
     PostgreSQLReadinessRequirement,
@@ -111,6 +115,14 @@ from extractflowia.application.credentials import (
     VALIDATE_CREDENTIAL_METADATA,
     CredentialAdministration,
 )
+from extractflowia.application.entity_import import (
+    EntityColumnMapping,
+    IdentifierColumn,
+)
+from extractflowia.application.entity_registration import (
+    REGISTER_ENTITY,
+    EntityImportConfirmation,
+)
 from extractflowia.application.metrics import OperationalMetrics
 from extractflowia.application.roles import (
     RoleAdministration,
@@ -160,6 +172,7 @@ from extractflowia.ports.observability import (
     OperationTelemetry,
 )
 from extractflowia.ports.persistence import (
+    EntityRegistrationOutcome,
     PersistenceConstraintViolation,
     PersistenceUnavailable,
     StorageCapability,
@@ -872,6 +885,138 @@ def test_live_entity_identity_migration_preserves_legacy_conflicts() -> None:
                 await work.entities.add(replace(accepted, id=EntityId(uuid4())))
 
     _run_live_case(scenario, revision="0015")
+
+
+def test_live_csv_confirmation_registers_valid_rows_once_and_audits_writes() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        now = datetime.now(UTC)
+        project = Project(ProjectId(uuid4()), "Import fixture", now, now)
+        other = replace(project, id=ProjectId(uuid4()), name="Other fixture")
+        projects = PostgreSQLProjectPersistence(connection)
+        async with projects.transaction() as work:
+            await work.projects.add(project)
+            await work.projects.add(other)
+            await work.entities.add(
+                Entity(
+                    EntityId(uuid4()),
+                    project.id,
+                    "Existing",
+                    "region",
+                    now,
+                    now,
+                    external_ids=(ExternalIdentifier("registry", "E-1"),),
+                )
+            )
+
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        entities = await PostgreSQLEntityRegistration.open(
+            connection, schema=schema, revision=_migration_head()
+        )
+        audit = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        role = Role("entity-import-fixture", frozenset({REGISTER_ENTITY}))
+        assert await grants.grant(
+            RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        confirmation = EntityImportConfirmation(
+            AuthorizationService((role,), grants), entities, audit
+        )
+        mapping = EntityColumnMapping(
+            "name", "type", (IdentifierColumn("identity", "registry"),)
+        )
+        preview = preview_entity_csv(
+            BytesIO(
+                b"name,type,identity\nDuplicate,region,E-1\nInvalid,,E-2\nNew,region,E-3\n"
+            ),
+            mapping,
+        )
+        batch = uuid4()
+        correlation = uuid4()
+        with pytest.raises(AuthorizationDenied):
+            await confirmation.confirm(
+                actor,
+                other.id,
+                preview,
+                registration_id=batch,
+                correlation_id=correlation,
+            )
+        report = await confirmation.confirm(
+            actor,
+            project.id,
+            preview,
+            registration_id=batch,
+            correlation_id=correlation,
+        )
+        assert report.problems == preview.problems
+        assert [(row.row_number, row.outcome) for row in report.rows] == [
+            (2, EntityRegistrationOutcome.CONFLICT),
+            (4, EntityRegistrationOutcome.CREATED),
+        ]
+        registered = report.rows[1].entity_id
+        assert registered is not None
+        retry = await confirmation.confirm(
+            actor,
+            project.id,
+            preview,
+            registration_id=batch,
+            correlation_id=correlation,
+        )
+        assert retry.rows[1].outcome is EntityRegistrationOutcome.ALREADY_CREATED
+        assert retry.rows[1].entity_id == registered
+        async with projects.transaction() as work:
+            assert await work.entities.get(other.id, registered) is None
+            created = await work.entities.get(project.id, registered)
+            assert created is not None and created.name == "New"
+
+        prior_audit = await connection.scalar(
+            select(security_audit_events.c.id).where(
+                security_audit_events.c.resource_id == registered,
+                security_audit_events.c.action == SecurityAction.REGISTER_ENTITY.value,
+            )
+        )
+        assert prior_audit is not None
+        second = preview_entity_csv(
+            BytesIO(b"name,type,identity\nAnother,region,E-4\n"), mapping
+        )
+        second_batch = uuid4()
+        with patch(
+            "extractflowia.adapters.postgresql.projects.uuid4", return_value=prior_audit
+        ):
+            with pytest.raises(PersistenceUnavailable):
+                await confirmation.confirm(
+                    actor,
+                    project.id,
+                    second,
+                    registration_id=second_batch,
+                    correlation_id=correlation,
+                )
+        retried_after_audit_failure = await confirmation.confirm(
+            actor,
+            project.id,
+            second,
+            registration_id=second_batch,
+            correlation_id=correlation,
+        )
+        assert (
+            retried_after_audit_failure.rows[0].outcome
+            is EntityRegistrationOutcome.CREATED
+        )
+        approvals = await connection.scalar(
+            select(func.count())
+            .select_from(security_audit_events)
+            .where(
+                security_audit_events.c.resource_id == registered,
+                security_audit_events.c.action == SecurityAction.REGISTER_ENTITY.value,
+                security_audit_events.c.outcome == AuditOutcome.APPROVED.value,
+            )
+        )
+        assert approvals == 1
+
+    _run_live_case(scenario)
 
 
 def test_live_research_storage_works_without_migration_privileges() -> None:

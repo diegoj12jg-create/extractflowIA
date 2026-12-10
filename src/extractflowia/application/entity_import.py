@@ -52,6 +52,15 @@ class EntityDraft:
     entity_type: str
     external_ids: tuple[ExternalIdentifier, ...]
 
+    def __post_init__(self) -> None:
+        values = tuple((item.namespace, item.value) for item in self.external_ids)
+        if (
+            not self.name.strip()
+            or not self.entity_type.strip()
+            or _validate_fields(self.name, self.entity_type, values) is not None
+        ):
+            raise InvalidEntityImport("Invalid entity registration draft")
+
 
 @dataclass(frozen=True, slots=True)
 class EntitySourceRow:
