@@ -107,6 +107,7 @@ from extractflowia.application.credentials import (
     VALIDATE_CREDENTIAL_METADATA,
     CredentialAdministration,
 )
+from extractflowia.application.metrics import OperationalMetrics
 from extractflowia.application.roles import (
     RoleAdministration,
     RoleChange,
@@ -2102,14 +2103,25 @@ def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> Non
             (read_projects,),
             capabilities=frozenset({StorageCapability.TRANSACTIONS}),
         )
-        diagnostic = await diagnose_postgresql_storage(connection, requirement)
+        metrics = OperationalMetrics()
+        diagnostic = await diagnose_postgresql_storage(
+            connection, requirement, observer=metrics
+        )
         assert diagnostic.status is StorageHealthStatus.READY
         assert diagnostic.issue is None and diagnostic.probe_seconds >= 0
         degraded = await diagnose_postgresql_storage(
-            connection, replace(requirement, revision="old")
+            connection, replace(requirement, revision="old"), observer=metrics
         )
         assert degraded.status is StorageHealthStatus.DEGRADED
         assert degraded.issue is ReadinessIssue.REVISION_MISMATCH
+        observed = metrics.snapshot().storage
+        assert observed.ready_probes_total == observed.degraded_probes_total == 1
+        assert observed.unavailable_probes_total == 0
+        assert sum(observed.probe_duration_bucket_counts) == 2
+        assert (
+            observed.probe_duration_sum_seconds
+            == diagnostic.probe_seconds + degraded.probe_seconds
+        )
         execution_capabilities = frozenset(
             {StorageCapability.TASK_OWNERSHIP, StorageCapability.BUDGET_RESERVATIONS}
         )

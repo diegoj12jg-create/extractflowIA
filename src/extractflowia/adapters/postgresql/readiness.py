@@ -16,6 +16,8 @@ from extractflowia.adapters.postgresql.connection import (
     UnsupportedPostgreSQLVersion,
     _read_health,
 )
+from extractflowia.ports.observability import StorageHealthStatus as StorageHealthStatus
+from extractflowia.ports.observability import StorageProbeObserver
 from extractflowia.ports.persistence import (
     PersistenceUnavailable,
     StorageCapability,
@@ -80,12 +82,6 @@ class PostgreSQLNotReady(PersistenceUnavailable):
         super().__init__(f"PostgreSQL readiness failed ({issue.value})")
 
 
-class StorageHealthStatus(StrEnum):
-    READY = "ready"
-    DEGRADED = "degraded"
-    UNAVAILABLE = "unavailable"
-
-
 @dataclass(frozen=True, slots=True)
 class PostgreSQLStorageDiagnostic:
     status: StorageHealthStatus
@@ -101,6 +97,7 @@ async def diagnose_postgresql_storage(
     requirement: PostgreSQLReadinessRequirement,
     *,
     retry_pool_timeout: bool = False,
+    observer: StorageProbeObserver | None = None,
 ) -> PostgreSQLStorageDiagnostic:
     """Report readiness, optionally retrying one timed-out pool checkout."""
     pool = bind.pool if isinstance(bind, AsyncEngine) else bind.engine.pool
@@ -128,8 +125,15 @@ async def diagnose_postgresql_storage(
         except PersistenceUnavailable:
             status = StorageHealthStatus.UNAVAILABLE
             issue = ReadinessIssue.CHECK_FAILED
+        elapsed = monotonic() - started
+        if observer is not None:
+            try:
+                observer.record_storage_probe(status, elapsed, checked_out)
+            except Exception:
+                # Optional metrics cannot change storage availability.
+                pass
         return PostgreSQLStorageDiagnostic(
-            status, monotonic() - started, checked_out, issue, missing, attempt
+            status, elapsed, checked_out, issue, missing, attempt
         )
     raise AssertionError("A storage diagnostic requires at least one attempt")
 

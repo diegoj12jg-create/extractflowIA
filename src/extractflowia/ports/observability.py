@@ -27,6 +27,23 @@ class Severity(IntEnum):
     CRITICAL = 50
 
 
+class StorageHealthStatus(StrEnum):
+    READY = "ready"
+    DEGRADED = "degraded"
+    UNAVAILABLE = "unavailable"
+
+
+class StorageProbeObserver(Protocol):
+    def record_storage_probe(
+        self,
+        status: StorageHealthStatus,
+        elapsed_seconds: float,
+        checked_out_connections: int | None,
+    ) -> None:
+        """Record a completed probe without exporting it synchronously."""
+        ...
+
+
 class Component(StrEnum):
     STORAGE = "storage"
 
