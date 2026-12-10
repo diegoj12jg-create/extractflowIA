@@ -169,8 +169,12 @@ from extractflowia.application.execution_preparation import (
     PreparationRequest,
 )
 from extractflowia.application.extraction_profiles import (
+    DUPLICATE_EXTRACTION_PROFILE,
     READ_EXTRACTION_PROFILE,
+    REVISE_EXTRACTION_PROFILE,
     SAVE_EXTRACTION_PROFILE,
+    ExtractionProfileChangeError,
+    ExtractionProfileCompatibility,
     ExtractionProfiles,
 )
 from extractflowia.application.metrics import OperationalMetrics
@@ -1767,8 +1771,26 @@ def test_live_extraction_profile_versions_are_immutable_and_audited() -> None:
                 actor=actor,
                 correlation_id=uuid4(),
             )
+        editor_role = Role(
+            "profile-editor-fixture",
+            frozenset(
+                {
+                    READ_EXTRACTION_PROFILE,
+                    REVISE_EXTRACTION_PROFILE,
+                    DUPLICATE_EXTRACTION_PROFILE,
+                }
+            ),
+        )
+        editor = Principal(uuid4(), PrincipalKind.USER)
+        assert await grants.grant(
+            RoleGrant(editor, editor_role.name, AccessScope(ScopeKind.PLATFORM)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
         profiles = ExtractionProfiles(
-            AuthorizationService((author_role, reader_role), grants), store, audit
+            AuthorizationService((author_role, reader_role, editor_role), grants),
+            store,
+            audit,
         )
         profile = ExtractionProfile(
             uuid4(),
@@ -1851,6 +1873,38 @@ def test_live_extraction_profile_versions_are_immutable_and_audited() -> None:
         with pytest.raises(PersistenceUnavailable):
             await store.save(pending, duplicate_event)
         assert await store.get(pending.id, pending.version) is None
+
+        changes = uuid4()
+        revised = replace(profile, version="v4", description="Revised fixture")
+        with pytest.raises(ExtractionProfileChangeError, match="new version"):
+            await profiles.revise(editor, reference, profile, correlation_id=changes)
+        with pytest.raises(AuthorizationDenied):
+            await profiles.revise(actor, reference, revised, correlation_id=changes)
+        assert await profiles.revise(editor, reference, revised, correlation_id=changes)
+        assert not await profiles.revise(
+            editor, reference, revised, correlation_id=changes
+        )
+        target = ExtractionProfileReference(uuid4(), "v1")
+        source = ExtractionProfileReference(revised.id, revised.version)
+        assert await profiles.duplicate(
+            editor, source, target, name="Copy", correlation_id=changes
+        )
+        assert await store.get(profile.id, profile.version) == profile
+        assert await store.get(target.id, target.version) == replace(
+            revised, id=target.id, version=target.version, name="Copy"
+        )
+        change_events = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(security_audit_events.c.correlation_id == changes)
+        )
+        assert sorted(tuple(row) for row in change_events) == sorted(
+            [
+                (SecurityAction.REVISE_EXTRACTION_PROFILE, AuditOutcome.DENIED),
+                (SecurityAction.REVISE_EXTRACTION_PROFILE, AuditOutcome.APPROVED),
+                (SecurityAction.DUPLICATE_EXTRACTION_PROFILE, AuditOutcome.APPROVED),
+            ]
+        )
 
     _run_live_case(scenario)
 
@@ -1962,6 +2016,15 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             profile, ExecutionSelection(), (plugin, dependency), framework_version="v1"
         )
         correlation = uuid4()
+        compatibility = ExtractionProfileCompatibility(
+            profiles, plugin_store, framework_version="v1"
+        )
+        assert (
+            await compatibility.validate(
+                actor, profile_reference, correlation_id=correlation
+            )
+            == schema
+        )
         preflight = ExecutionPreflight(
             AuthorizationService((role,), grants),
             persistence,
@@ -2117,6 +2180,11 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert await catalog.set_active(
             actor, dependency.reference, active=False, correlation_id=uuid4()
         )
+        with pytest.raises(PluginResolutionError) as incompatible_profile:
+            await compatibility.validate(
+                actor, profile_reference, correlation_id=correlation
+            )
+        assert incompatible_profile.value.issue is PluginResolutionIssue.MISSING_PLUGIN
         unavailable_snapshot = SnapshotId(uuid4())
         with pytest.raises(PluginResolutionError) as missing_dependency:
             await preparation.capture(

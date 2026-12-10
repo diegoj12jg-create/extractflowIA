@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Protocol
 from uuid import UUID, uuid4
 
 from extractflowia.domain.extraction_profiles import (
@@ -12,7 +11,6 @@ from extractflowia.domain.extraction_profiles import (
     ExtractionProfileReference,
 )
 from extractflowia.domain.identity import EntityId, ProjectId
-from extractflowia.domain.plugins import PluginManifest
 from extractflowia.ports.persistence import ProjectPersistence
 from extractflowia.security.audit import (
     AuditOutcome,
@@ -37,6 +35,7 @@ from .configuration_limits import (
     resolve_execution_limits,
 )
 from .extraction_profiles import ExtractionProfiles
+from .plugin_catalog import AvailablePluginCatalog
 from .schema_compiler import UnifiedSchema, compile_schema
 
 PREPARE_EXTRACTION = Permission("extraction", "prepare")
@@ -63,10 +62,6 @@ class PreparedExtraction:
     profile_version: str
     schema: UnifiedSchema
     limits: tuple[ResolvedLimit, ...]
-
-
-class AvailablePluginCatalog(Protocol):
-    async def available(self) -> tuple[PluginManifest, ...]: ...
 
 
 class ExecutionPreflight:

@@ -1,10 +1,15 @@
 """Authorize access to reusable extraction profile versions."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from extractflowia.domain.extraction_profiles import ExtractionProfile
+from extractflowia.domain.extraction_profiles import (
+    ExecutionSelection,
+    ExtractionProfile,
+    ExtractionProfileReference,
+)
 from extractflowia.security.audit import (
     AuditOutcome,
     SecurityAction,
@@ -20,8 +25,17 @@ from extractflowia.security.authorization import (
     ScopeKind,
 )
 
+from .plugin_catalog import AvailablePluginCatalog
+from .schema_compiler import UnifiedSchema, compile_schema
+
+REVISE_EXTRACTION_PROFILE = Permission("extraction_profile", "revise")
+DUPLICATE_EXTRACTION_PROFILE = Permission("extraction_profile", "duplicate")
 SAVE_EXTRACTION_PROFILE = Permission("extraction_profile", "save")
 READ_EXTRACTION_PROFILE = Permission("extraction_profile", "read")
+
+
+class ExtractionProfileChangeError(ValueError):
+    """A profile derivation has an invalid source or target."""
 
 
 class ExtractionProfileStore(Protocol):
@@ -67,6 +81,71 @@ class ExtractionProfiles:
         )
         return await self._store.get(profile_id, version)
 
+    async def revise(
+        self,
+        actor: Principal,
+        source: ExtractionProfileReference,
+        revised: ExtractionProfile,
+        *,
+        correlation_id: UUID,
+    ) -> bool:
+        event = await self._authorize(
+            actor,
+            revised.id,
+            REVISE_EXTRACTION_PROFILE,
+            SecurityAction.REVISE_EXTRACTION_PROFILE,
+            correlation_id,
+        )
+        if revised.id != source.id or revised.version == source.version:
+            raise ExtractionProfileChangeError(
+                "A revision requires a new version of the same profile"
+            )
+        await self._require_version(actor, source, correlation_id=correlation_id)
+        return await self._store.save(revised, event)
+
+    async def duplicate(
+        self,
+        actor: Principal,
+        source: ExtractionProfileReference,
+        target: ExtractionProfileReference,
+        *,
+        name: str,
+        correlation_id: UUID,
+    ) -> bool:
+        event = await self._authorize(
+            actor,
+            target.id,
+            DUPLICATE_EXTRACTION_PROFILE,
+            SecurityAction.DUPLICATE_EXTRACTION_PROFILE,
+            correlation_id,
+        )
+        if target.id == source.id:
+            raise ExtractionProfileChangeError(
+                "A duplicate requires a distinct profile identity"
+            )
+        original = await self._require_version(
+            actor, source, correlation_id=correlation_id
+        )
+        return await self._store.save(
+            replace(original, id=target.id, version=target.version, name=name), event
+        )
+
+    async def _require_version(
+        self,
+        actor: Principal,
+        reference: ExtractionProfileReference,
+        *,
+        correlation_id: UUID,
+    ) -> ExtractionProfile:
+        profile = await self.get(
+            actor, reference.id, reference.version, correlation_id=correlation_id
+        )
+        if profile is None:
+            raise ExtractionProfileChangeError(
+                "The source profile version is not registered"
+            )
+        return profile
+
     async def _authorize(
         self,
         actor: Principal,
@@ -99,3 +178,38 @@ class ExtractionProfiles:
         except Exception:
             pass
         raise AuthorizationDenied("Operation not authorized") from None
+
+
+class ExtractionProfileCompatibility:
+    def __init__(
+        self,
+        profiles: ExtractionProfiles,
+        plugins: AvailablePluginCatalog,
+        *,
+        framework_version: str,
+    ) -> None:
+        if not framework_version.strip():
+            raise ValueError("A framework version is required")
+        self._profiles = profiles
+        self._plugins = plugins
+        self._framework_version = framework_version
+
+    async def validate(
+        self,
+        actor: Principal,
+        reference: ExtractionProfileReference,
+        *,
+        correlation_id: UUID,
+    ) -> UnifiedSchema:
+        """Check the saved knowledge selection against currently active definitions."""
+        profile = await self._profiles.get(
+            actor, reference.id, reference.version, correlation_id=correlation_id
+        )
+        if profile is None:
+            raise ExtractionProfileChangeError("The profile version is not registered")
+        return compile_schema(
+            profile,
+            ExecutionSelection(),
+            await self._plugins.available(),
+            framework_version=self._framework_version,
+        )

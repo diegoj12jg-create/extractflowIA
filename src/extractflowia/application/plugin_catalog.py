@@ -32,6 +32,10 @@ class PluginRevisionError(ValueError):
     """The requested change violates the versioning contract."""
 
 
+class AvailablePluginCatalog(Protocol):
+    async def available(self) -> tuple[PluginManifest, ...]: ...
+
+
 class PluginCatalogStore(Protocol):
     async def get(self, reference: PluginReference) -> PluginManifest | None: ...
 
