@@ -119,3 +119,11 @@ class EntityRegistrationStore(Protocol):
     ) -> EntityRegistrationOutcome:
         """Persist an entity and its mandatory audit event together."""
         ...
+
+
+class ProjectRegistrationStore(Protocol):
+    async def register_project(
+        self, project: Project, *, actor: Principal, correlation_id: UUID
+    ) -> bool:
+        """Create and audit a project, returning false for an identical retry."""
+        ...

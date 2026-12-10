@@ -8,6 +8,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import insert, select
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -95,6 +96,77 @@ class PostgreSQLProjectPersistence:
         else:
             return
         raise error from None
+
+
+class PostgreSQLProjectRegistration:
+    def __init__(self, bind: AsyncEngine | AsyncConnection) -> None:
+        if bind.dialect.name != "postgresql":
+            raise ValueError("Project registration requires PostgreSQL")
+        self._sessions = async_sessionmaker(
+            bind, close_resets_only=False, join_transaction_mode="create_savepoint"
+        )
+
+    @classmethod
+    async def open(
+        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+    ) -> "PostgreSQLProjectRegistration":
+        registration = cls(bind)
+        await check_postgresql_bind_readiness(
+            bind,
+            PostgreSQLReadinessRequirement(
+                schema,
+                revision,
+                (
+                    RequiredTableAccess(projects.name, _PROJECT_PRIVILEGES),
+                    RequiredTableAccess(
+                        security_audit_events.name, frozenset({TablePrivilege.INSERT})
+                    ),
+                ),
+            ),
+        )
+        return registration
+
+    async def register_project(
+        self, project: Project, *, actor: Principal, correlation_id: UUID
+    ) -> bool:
+        statement = (
+            postgres_insert(projects)
+            .values(**_project_values(project))
+            .on_conflict_do_nothing(index_elements=[projects.c.id])
+            .returning(projects.c.id)
+        )
+        try:
+            async with self._sessions.begin() as session:
+                created = await session.scalar(statement)
+                if created is None:
+                    existing = await _Projects(session).get(project.id)
+                    if (
+                        existing is not None
+                        and existing.name == project.name
+                        and existing.description == project.description
+                    ):
+                        return False
+                    raise PersistenceConstraintViolation(
+                        "Project identity already exists"
+                    )
+                await session.execute(
+                    security_audit_insert(
+                        SecurityAuditEvent(
+                            uuid4(),
+                            datetime.now(UTC),
+                            SecurityAction.CREATE_PROJECT,
+                            AuditOutcome.APPROVED,
+                            correlation_id,
+                            actor,
+                            project.id,
+                        )
+                    )
+                )
+                return True
+        except SQLAlchemyError:
+            raise PersistenceUnavailable(
+                "Project registration could not complete"
+            ) from None
 
 
 class PostgreSQLEntityRegistration:
@@ -199,15 +271,7 @@ class _Projects:
         self._session = session
 
     async def add(self, project: Project) -> None:
-        await self._session.execute(
-            insert(projects).values(
-                id=project.id,
-                name=project.name,
-                description=project.description,
-                created_at=project.created_at,
-                updated_at=project.updated_at,
-            )
-        )
+        await self._session.execute(insert(projects).values(**_project_values(project)))
 
     async def get(self, project_id: ProjectId) -> Project | None:
         result = await self._session.execute(
@@ -223,6 +287,16 @@ class _Projects:
             row["updated_at"],
             row["description"],
         )
+
+
+def _project_values(project: Project) -> dict[str, UUID | str | datetime]:
+    return {
+        "id": project.id,
+        "name": project.name,
+        "description": project.description,
+        "created_at": project.created_at,
+        "updated_at": project.updated_at,
+    }
 
 
 class _Entities:

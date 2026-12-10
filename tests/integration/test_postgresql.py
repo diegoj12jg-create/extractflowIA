@@ -59,6 +59,7 @@ from extractflowia.adapters.postgresql.profile_input import (
 from extractflowia.adapters.postgresql.projects import (
     PostgreSQLEntityRegistration,
     PostgreSQLProjectPersistence,
+    PostgreSQLProjectRegistration,
 )
 from extractflowia.adapters.postgresql.readiness import (
     PostgreSQLNotReady,
@@ -124,6 +125,7 @@ from extractflowia.application.entity_registration import (
     EntityImportConfirmation,
 )
 from extractflowia.application.metrics import OperationalMetrics
+from extractflowia.application.projects import CREATE_PROJECT, ProjectAdministration
 from extractflowia.application.roles import (
     RoleAdministration,
     RoleChange,
@@ -1015,6 +1017,85 @@ def test_live_csv_confirmation_registers_valid_rows_once_and_audits_writes() -> 
             )
         )
         assert approvals == 1
+
+    _run_live_case(scenario)
+
+
+def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        head = _migration_head()
+        project_store = await PostgreSQLProjectRegistration.open(
+            connection, schema=schema, revision=head
+        )
+        entity_store = await PostgreSQLEntityRegistration.open(
+            connection, schema=schema, revision=head
+        )
+        audit = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        admin = Principal(uuid4(), PrincipalKind.USER)
+        operator = Principal(uuid4(), PrincipalKind.USER)
+        permissions = Role(
+            "manual-registration-fixture", frozenset({CREATE_PROJECT, REGISTER_ENTITY})
+        )
+        assert await grants.grant(
+            RoleGrant(admin, permissions.name, AccessScope(ScopeKind.PLATFORM)),
+            actor=admin,
+            correlation_id=uuid4(),
+        )
+        authorization = AuthorizationService((permissions,), grants)
+        projects = ProjectAdministration(authorization, project_store, audit)
+        entities = EntityImportConfirmation(authorization, entity_store, audit)
+        now = datetime.now(UTC)
+        project = Project(ProjectId(uuid4()), "Manual project fixture", now, now)
+        correlation = uuid4()
+        assert await projects.create(admin, project, correlation_id=correlation)
+        assert not await projects.create(admin, project, correlation_id=correlation)
+        with pytest.raises(PersistenceConstraintViolation):
+            await projects.create(
+                admin, replace(project, name="Different"), correlation_id=correlation
+            )
+
+        assert await grants.grant(
+            RoleGrant(
+                operator, permissions.name, AccessScope(ScopeKind.PROJECT, project.id)
+            ),
+            actor=admin,
+            correlation_id=uuid4(),
+        )
+        other = replace(project, id=ProjectId(uuid4()), name="Other fixture")
+        with pytest.raises(AuthorizationDenied):
+            await projects.create(operator, other, correlation_id=correlation)
+        entity = Entity(
+            EntityId(uuid4()), project.id, "Manual entity", "region", now, now
+        )
+        with pytest.raises(AuthorizationDenied):
+            await entities.register_manual(admin, entity, correlation_id=correlation)
+        assert await entities.register_manual(
+            operator, entity, correlation_id=correlation
+        ) is (EntityRegistrationOutcome.CREATED)
+        assert await entities.register_manual(
+            operator, entity, correlation_id=correlation
+        ) is (EntityRegistrationOutcome.ALREADY_CREATED)
+
+        events = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(security_audit_events.c.correlation_id == correlation)
+        )
+        recorded_events = [tuple(event) for event in events]
+        assert len(recorded_events) == 4
+        assert set(recorded_events) == {
+            (SecurityAction.CREATE_PROJECT, AuditOutcome.APPROVED),
+            (SecurityAction.CREATE_PROJECT, AuditOutcome.DENIED),
+            (SecurityAction.REGISTER_ENTITY, AuditOutcome.APPROVED),
+            (SecurityAction.REGISTER_ENTITY, AuditOutcome.DENIED),
+        }
+        async with PostgreSQLProjectPersistence(connection).transaction() as work:
+            assert await work.projects.get(project.id) == project
+            assert await work.projects.get(other.id) is None
+            assert await work.entities.get(project.id, entity.id) == entity
 
     _run_live_case(scenario)
 

@@ -103,6 +103,15 @@ class EntityImportConfirmation:
             )
         return EntityRegistrationReport(tuple(rows), preview.problems)
 
+    async def register_manual(
+        self, actor: Principal, entity: Entity, *, correlation_id: UUID
+    ) -> EntityRegistrationOutcome:
+        """Register one manually entered entity using its stable internal ID."""
+        await self._require(actor, entity.project_id, correlation_id)
+        return await self._entities.register(
+            entity, actor=actor, correlation_id=correlation_id
+        )
+
     async def _require(
         self, actor: Principal, project_id: ProjectId, correlation_id: UUID
     ) -> None:

@@ -24,6 +24,7 @@ class SecurityAction(StrEnum):
     DISABLE_ACCOUNT = "disable_account"
     GRANT_ROLE = "grant_role"
     REVOKE_ROLE = "revoke_role"
+    CREATE_PROJECT = "create_project"
     REGISTER_ENTITY = "register_entity"
     REGISTER_ARTIFACT = "register_artifact"
     INSPECT_ARTIFACT = "inspect_artifact"
