@@ -22,7 +22,7 @@ from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
-from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from extractflowia.adapters.environment_secrets import (
     ENVIRONMENT_PROVIDER,
@@ -704,6 +704,65 @@ def test_live_postgresql_recovers_pool_after_connection_loss() -> None:
             assert fixture_schema is None
 
     _run_live_case(scenario)
+
+
+def test_live_postgresql_isolates_concurrent_project_writes() -> None:
+    async def scenario(engine: AsyncEngine) -> None:
+        schema = "extractflowia_case_" + uuid4().hex
+        async with engine.begin() as setup:
+            await setup.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await setup.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            await setup.run_sync(_upgrade)
+
+        try:
+            async with engine.connect() as writer, engine.connect() as contender:
+                for connection in (writer, contender):
+                    await connection.execute(text(f'SET search_path TO "{schema}"'))
+                    await connection.commit()
+                head = _migration_head()
+                first = await PostgreSQLProjectPersistence.open(
+                    writer, schema=schema, revision=head
+                )
+                second = await PostgreSQLProjectPersistence.open(
+                    contender, schema=schema, revision=head
+                )
+                contender_pid = await contender.scalar(
+                    text("SELECT pg_catalog.pg_backend_pid()")
+                )
+                await writer.commit()
+                await contender.commit()
+                now = datetime(2026, 1, 1, tzinfo=UTC)
+                winner = Project(ProjectId(uuid4()), "First writer", now, now)
+                duplicate = replace(winner, name="Second writer")
+                losing_write = replace(duplicate, id=ProjectId(uuid4()))
+
+                async def competing_write() -> None:
+                    with pytest.raises(PersistenceConstraintViolation):
+                        async with second.transaction() as work:
+                            assert await work.projects.get(winner.id) is None
+                            await work.projects.add(losing_write)
+                            await work.projects.add(duplicate)
+
+                async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                    async with first.transaction() as work:
+                        await work.projects.add(winner)
+                        tasks.create_task(competing_write())
+                        while not await writer.scalar(
+                            text(
+                                "SELECT cardinality(pg_catalog.pg_blocking_pids(:pid)) > 0"
+                            ),
+                            {"pid": contender_pid},
+                        ):
+                            await asyncio.sleep(0.01)
+
+                async with second.transaction() as work:
+                    assert await work.projects.get(winner.id) == winner
+                    assert await work.projects.get(losing_write.id) is None
+        finally:
+            async with engine.begin() as cleanup:
+                await cleanup.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+    _run_live_engine(scenario)
 
 
 def test_live_postgresql_artifact_registration(tmp_path: Path) -> None:
@@ -1567,6 +1626,20 @@ def _migration_head() -> str:
 def _run_live_case(
     case: Callable[[AsyncConnection], Awaitable[None]], *, revision: str = "head"
 ) -> None:
+    async def scenario(engine: AsyncEngine) -> None:
+        async with engine.connect() as connection, connection.begin() as isolation:
+            namespace = "extractflowia_case_" + uuid4().hex
+            await connection.execute(text(f'CREATE SCHEMA "{namespace}"'))
+            await connection.execute(text(f'SET LOCAL search_path TO "{namespace}"'))
+            assert await connection.scalar(text("SELECT current_schema()")) == namespace
+            await connection.run_sync(_upgrade, revision)
+            await case(connection)
+            await isolation.rollback()
+
+    _run_live_engine(scenario)
+
+
+def _run_live_engine(case: Callable[[AsyncEngine], Awaitable[None]]) -> None:
     raw = getenv(_TEST_URL)
     if not raw:
         pytest.skip(f"Set {_TEST_URL} to a dedicated local PostgreSQL test database")
@@ -1586,20 +1659,7 @@ def _run_live_case(
             connect_args={"hostaddr": url.host, "connect_timeout": 5, "options": ""},
         )
         try:
-            async with engine.connect() as connection, connection.begin() as isolation:
-                namespace = "extractflowia_case_" + uuid4().hex
-                await connection.execute(text(f'CREATE SCHEMA "{namespace}"'))
-                await connection.execute(
-                    text(f'SET LOCAL search_path TO "{namespace}"')
-                )
-                assert (
-                    await connection.scalar(text("SELECT current_schema()"))
-                    == namespace
-                )
-                await connection.run_sync(_upgrade, revision)
-
-                await case(connection)
-                await isolation.rollback()
+            await case(engine)
         finally:
             await engine.dispose()
 
