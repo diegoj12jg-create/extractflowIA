@@ -2,16 +2,19 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from time import monotonic
 
 from sqlalchemy import Column, MetaData, Table, Text, select, text
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.pool import QueuePool
 
 from extractflowia.adapters.postgresql.connection import PostgreSQLHealth, _read_health
 from extractflowia.ports.persistence import (
     PersistenceUnavailable,
     StorageCapability,
+    UnsupportedStorageCapabilities,
     require_storage_capabilities,
 )
 
@@ -68,6 +71,51 @@ class PostgreSQLNotReady(PersistenceUnavailable):
     def __init__(self, issue: ReadinessIssue) -> None:
         self.issue = issue
         super().__init__(f"PostgreSQL readiness failed ({issue.value})")
+
+
+class StorageHealthStatus(StrEnum):
+    READY = "ready"
+    DEGRADED = "degraded"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class PostgreSQLStorageDiagnostic:
+    status: StorageHealthStatus
+    probe_seconds: float
+    checked_out_connections: int | None
+    issue: ReadinessIssue | None = None
+    missing_capabilities: frozenset[StorageCapability] = frozenset()
+
+
+async def diagnose_postgresql_storage(
+    bind: AsyncEngine | AsyncConnection, requirement: PostgreSQLReadinessRequirement
+) -> PostgreSQLStorageDiagnostic:
+    """Report sanitized readiness and pool diagnostics for one workload."""
+    pool = bind.pool if isinstance(bind, AsyncEngine) else bind.engine.pool
+    checked_out = pool.checkedout() if isinstance(pool, QueuePool) else None
+    started = monotonic()
+    status = StorageHealthStatus.READY
+    issue = None
+    missing = frozenset[StorageCapability]()
+    try:
+        await check_postgresql_bind_readiness(bind, requirement)
+    except PostgreSQLNotReady as error:
+        issue = error.issue
+        status = (
+            StorageHealthStatus.UNAVAILABLE
+            if issue is ReadinessIssue.CHECK_FAILED
+            else StorageHealthStatus.DEGRADED
+        )
+    except UnsupportedStorageCapabilities as error:
+        status = StorageHealthStatus.DEGRADED
+        missing = error.missing
+    except PersistenceUnavailable:
+        status = StorageHealthStatus.UNAVAILABLE
+        issue = ReadinessIssue.CHECK_FAILED
+    return PostgreSQLStorageDiagnostic(
+        status, monotonic() - started, checked_out, issue, missing
+    )
 
 
 _TABLE_ACCESS = text("""

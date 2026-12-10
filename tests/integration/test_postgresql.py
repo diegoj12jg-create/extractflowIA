@@ -49,7 +49,9 @@ from extractflowia.adapters.postgresql.readiness import (
     PostgreSQLReadinessRequirement,
     ReadinessIssue,
     RequiredTableAccess,
+    StorageHealthStatus,
     TablePrivilege,
+    diagnose_postgresql_storage,
     require_postgresql_readiness,
 )
 from extractflowia.adapters.postgresql.roles import PostgreSQLRoleGrantStore
@@ -1374,6 +1376,16 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
                     await held.scalar(text("SELECT pg_catalog.pg_backend_pid()"))
                     == backend
                 )
+                async with asyncio.timeout(5):
+                    diagnostic = await diagnose_postgresql_storage(
+                        engine,
+                        PostgreSQLReadinessRequirement(
+                            profile.schema, _migration_head(), ()
+                        ),
+                    )
+                assert diagnostic.status is StorageHealthStatus.UNAVAILABLE
+                assert diagnostic.issue is ReadinessIssue.CHECK_FAILED
+                assert diagnostic.checked_out_connections == 1
                 assert reads == ["FIXTURE_DB"]
             async with engine.connect() as recovered:
                 assert (
@@ -1404,6 +1416,14 @@ def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> Non
             (read_projects,),
             capabilities=frozenset({StorageCapability.TRANSACTIONS}),
         )
+        diagnostic = await diagnose_postgresql_storage(connection, requirement)
+        assert diagnostic.status is StorageHealthStatus.READY
+        assert diagnostic.issue is None and diagnostic.probe_seconds >= 0
+        degraded = await diagnose_postgresql_storage(
+            connection, replace(requirement, revision="old")
+        )
+        assert degraded.status is StorageHealthStatus.DEGRADED
+        assert degraded.issue is ReadinessIssue.REVISION_MISMATCH
         execution_capabilities = frozenset(
             {StorageCapability.TASK_OWNERSHIP, StorageCapability.BUDGET_RESERVATIONS}
         )
