@@ -2,6 +2,7 @@
 
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol
 
 from extractflowia.domain.entities import Entity, Project
@@ -14,6 +15,39 @@ class PersistenceUnavailable(RuntimeError):
 
 class PersistenceConstraintViolation(ValueError):
     """The proposed write would violate a persistent invariant."""
+
+
+class StorageCapability(StrEnum):
+    TRANSACTIONS = "transactions"
+    ATOMIC_UPDATES = "atomic_updates"
+    UNIQUE_CONSTRAINTS = "unique_constraints"
+    CONCURRENT_ACCESS = "concurrent_access"
+    CONDITIONAL_WRITES = "conditional_writes"
+    TASK_OWNERSHIP = "task_ownership"
+    BUDGET_RESERVATIONS = "budget_reservations"
+    ASYNCHRONOUS_ACCESS = "asynchronous_access"
+    BULK_OPERATIONS = "bulk_operations"
+    SCHEMA_MIGRATION = "schema_migration"
+    BACKUP_AND_RESTORE = "backup_and_restore"
+    ENCRYPTION = "encryption"
+    REPLICATION = "replication"
+    SHARED_ACCESS = "shared_access"
+
+
+class UnsupportedStorageCapabilities(PersistenceUnavailable):
+    def __init__(self, missing: frozenset[StorageCapability]) -> None:
+        self.missing = missing
+        names = ", ".join(sorted(missing))
+        super().__init__(f"Storage does not support required capabilities ({names})")
+
+
+def require_storage_capabilities(
+    supported: frozenset[StorageCapability], required: frozenset[StorageCapability]
+) -> None:
+    """Reject an adapter that cannot provide every workload guarantee."""
+    missing = required - supported
+    if missing:
+        raise UnsupportedStorageCapabilities(missing)
 
 
 class ProjectRepository(Protocol):

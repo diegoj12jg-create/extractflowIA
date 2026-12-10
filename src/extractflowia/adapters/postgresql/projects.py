@@ -20,6 +20,7 @@ from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
     ProjectUnitOfWork,
+    StorageCapability,
 )
 
 from .readiness import (
@@ -53,6 +54,9 @@ class PostgreSQLProjectPersistence:
             (
                 RequiredTableAccess(projects.name, _PROJECT_PRIVILEGES),
                 RequiredTableAccess(entities.name, _PROJECT_PRIVILEGES),
+            ),
+            capabilities=frozenset(
+                {StorageCapability.TRANSACTIONS, StorageCapability.ASYNCHRONOUS_ACCESS}
             ),
         )
         await check_postgresql_bind_readiness(bind, requirement)

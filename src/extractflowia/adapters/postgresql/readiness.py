@@ -9,7 +9,23 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from extractflowia.adapters.postgresql.connection import PostgreSQLHealth, _read_health
-from extractflowia.ports.persistence import PersistenceUnavailable
+from extractflowia.ports.persistence import (
+    PersistenceUnavailable,
+    StorageCapability,
+    require_storage_capabilities,
+)
+
+POSTGRESQL_CAPABILITIES = frozenset(
+    {
+        StorageCapability.TRANSACTIONS,
+        StorageCapability.ATOMIC_UPDATES,
+        StorageCapability.UNIQUE_CONSTRAINTS,
+        StorageCapability.CONCURRENT_ACCESS,
+        StorageCapability.CONDITIONAL_WRITES,
+        StorageCapability.ASYNCHRONOUS_ACCESS,
+        StorageCapability.SCHEMA_MIGRATION,
+    }
+)
 
 
 class TablePrivilege(StrEnum):
@@ -36,6 +52,7 @@ class PostgreSQLReadinessRequirement:
     schema: str
     revision: str
     tables: tuple[RequiredTableAccess, ...]
+    capabilities: frozenset[StorageCapability] = frozenset()
 
 
 class ReadinessIssue(StrEnum):
@@ -86,6 +103,7 @@ async def require_postgresql_readiness(
     """Check readiness on the connection and transaction the caller provides."""
     if connection.dialect.name != "postgresql":
         raise ValueError("This readiness check requires PostgreSQL")
+    require_storage_capabilities(POSTGRESQL_CAPABILITIES, requirement.capabilities)
 
     try:
         health = await _read_health(connection)

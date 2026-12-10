@@ -98,6 +98,8 @@ from extractflowia.ports.artifacts import (
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
+    StorageCapability,
+    UnsupportedStorageCapabilities,
 )
 from extractflowia.security.audit import (
     AuditOutcome,
@@ -1200,7 +1202,24 @@ def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> Non
         read_projects = RequiredTableAccess(
             "projects", frozenset({TablePrivilege.SELECT})
         )
-        requirement = PostgreSQLReadinessRequirement(schema, head, (read_projects,))
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            head,
+            (read_projects,),
+            capabilities=frozenset({StorageCapability.TRANSACTIONS}),
+        )
+        execution_capabilities = frozenset(
+            {StorageCapability.TASK_OWNERSHIP, StorageCapability.BUDGET_RESERVATIONS}
+        )
+        with pytest.raises(UnsupportedStorageCapabilities) as unsupported:
+            await require_postgresql_readiness(
+                connection,
+                replace(
+                    requirement,
+                    capabilities=requirement.capabilities | execution_capabilities,
+                ),
+            )
+        assert unsupported.value.missing == execution_capabilities
         assert (
             await require_postgresql_readiness(connection, requirement)
         ).schema == schema
