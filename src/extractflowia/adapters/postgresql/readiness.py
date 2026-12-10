@@ -5,7 +5,8 @@ from enum import StrEnum
 
 from sqlalchemy import Column, MetaData, Table, Text, select, text
 from sqlalchemy.engine import ScalarResult
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from extractflowia.adapters.postgresql.connection import PostgreSQLHealth, _read_health
 from extractflowia.ports.persistence import PersistenceUnavailable
@@ -59,6 +60,24 @@ _TABLE_ACCESS = text("""
     WHERE namespace.nspname = :schema AND relation.relname = :table
       AND relation.relkind IN ('r', 'p')
 """)
+
+
+async def check_postgresql_bind_readiness(
+    bind: AsyncEngine | AsyncConnection, requirement: PostgreSQLReadinessRequirement
+) -> None:
+    """Check a caller-owned connection or borrow one from the engine."""
+    try:
+        if isinstance(bind, AsyncEngine):
+            async with bind.connect() as connection:
+                await require_postgresql_readiness(connection, requirement)
+        else:
+            await require_postgresql_readiness(bind, requirement)
+    except SQLAlchemyError:
+        # Pool and driver errors can contain connection details.
+        pass
+    else:
+        return
+    raise PostgreSQLNotReady(ReadinessIssue.CHECK_FAILED)
 
 
 async def require_postgresql_readiness(

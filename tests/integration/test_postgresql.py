@@ -1017,7 +1017,21 @@ async def _artifact_inventory(connection: AsyncConnection, *, directory: Path) -
     root = directory / "inventory-store"
     root.mkdir(mode=0o700)
     storage = LocalArtifactStore(root, max_bytes=64)
-    catalog = PostgreSQLArtifactCatalog(connection)
+    schema = await connection.scalar(text("SELECT current_schema()"))
+    assert isinstance(schema, str)
+    head = _migration_head()
+    with pytest.raises(PostgreSQLNotReady) as failure:
+        async with connection.begin_nested():
+            await connection.execute(
+                text("ALTER TABLE artifact_purges RENAME TO fixture_unavailable_purges")
+            )
+            await PostgreSQLArtifactCatalog.open(
+                connection, schema=schema, revision=head
+            )
+    assert failure.value.issue is ReadinessIssue.TABLE_UNAVAILABLE
+    catalog = await PostgreSQLArtifactCatalog.open(
+        connection, schema=schema, revision=head
+    )
     first = ArtifactRecord(
         ArtifactId(UUID(int=1)),
         project.id,

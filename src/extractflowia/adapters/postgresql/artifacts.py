@@ -30,6 +30,12 @@ from extractflowia.ports.persistence import (
     PersistenceUnavailable,
 )
 
+from .readiness import (
+    PostgreSQLReadinessRequirement,
+    RequiredTableAccess,
+    TablePrivilege,
+    check_postgresql_bind_readiness,
+)
 from .schema import artifact_purges, artifact_records
 
 
@@ -40,6 +46,34 @@ class PostgreSQLArtifactCatalog:
         self._sessions = async_sessionmaker(
             bind, close_resets_only=False, join_transaction_mode="create_savepoint"
         )
+
+    @classmethod
+    async def open(
+        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+    ) -> "PostgreSQLArtifactCatalog":
+        """Verify the tables and privileges used by registration and inventory."""
+        catalog = cls(bind)
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            revision,
+            (
+                RequiredTableAccess(
+                    artifact_records.name,
+                    frozenset(
+                        {
+                            TablePrivilege.SELECT,
+                            TablePrivilege.INSERT,
+                            TablePrivilege.UPDATE,
+                        }
+                    ),
+                ),
+                RequiredTableAccess(
+                    artifact_purges.name, frozenset({TablePrivilege.SELECT})
+                ),
+            ),
+        )
+        await check_postgresql_bind_readiness(bind, requirement)
+        return catalog
 
     async def stage(self, record: ArtifactRecord) -> None:
         if record.reference is not None or record.retired_at is not None:

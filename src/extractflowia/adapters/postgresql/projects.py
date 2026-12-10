@@ -23,12 +23,10 @@ from extractflowia.ports.persistence import (
 )
 
 from .readiness import (
-    PostgreSQLNotReady,
     PostgreSQLReadinessRequirement,
-    ReadinessIssue,
     RequiredTableAccess,
     TablePrivilege,
-    require_postgresql_readiness,
+    check_postgresql_bind_readiness,
 )
 from .schema import entities, projects
 
@@ -57,18 +55,8 @@ class PostgreSQLProjectPersistence:
                 RequiredTableAccess(entities.name, _PROJECT_PRIVILEGES),
             ),
         )
-        try:
-            if isinstance(bind, AsyncEngine):
-                async with bind.connect() as connection:
-                    await require_postgresql_readiness(connection, requirement)
-            else:
-                await require_postgresql_readiness(bind, requirement)
-        except SQLAlchemyError:
-            # Pool and driver errors can contain connection details.
-            pass
-        else:
-            return persistence
-        raise PostgreSQLNotReady(ReadinessIssue.CHECK_FAILED)
+        await check_postgresql_bind_readiness(bind, requirement)
+        return persistence
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[ProjectUnitOfWork]:
