@@ -31,6 +31,8 @@ class SecurityAction(StrEnum):
     READ_EXTRACTION_CONFIGURATION = "read_extraction_configuration"
     SAVE_SCHEMA_SNAPSHOT = "save_schema_snapshot"
     READ_SCHEMA_SNAPSHOT = "read_schema_snapshot"
+    SAVE_EXTRACTION_PROFILE = "save_extraction_profile"
+    READ_EXTRACTION_PROFILE = "read_extraction_profile"
     REGISTER_PLUGIN = "register_plugin"
     REVISE_PLUGIN = "revise_plugin"
     DUPLICATE_PLUGIN = "duplicate_plugin"

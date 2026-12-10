@@ -54,6 +54,9 @@ from extractflowia.adapters.postgresql.entity_groups import PostgreSQLEntityGrou
 from extractflowia.adapters.postgresql.execution_configurations import (
     PostgreSQLExecutionConfigurations,
 )
+from extractflowia.adapters.postgresql.extraction_profiles import (
+    PostgreSQLExtractionProfiles,
+)
 from extractflowia.adapters.postgresql.login import (
     LoginAttemptLimits,
     PostgreSQLLoginStore,
@@ -159,6 +162,11 @@ from extractflowia.application.execution_preparation import (
     CAPTURE_EXTRACTION_CONFIGURATION,
     ExecutionPreparation,
     PreparationRequest,
+)
+from extractflowia.application.extraction_profiles import (
+    READ_EXTRACTION_PROFILE,
+    SAVE_EXTRACTION_PROFILE,
+    ExtractionProfiles,
 )
 from extractflowia.application.metrics import OperationalMetrics
 from extractflowia.application.plugin_catalog import (
@@ -1732,6 +1740,96 @@ def test_live_variable_claim_migration_preserves_registered_definitions() -> Non
         assert await store.register(replace(candidate, variables=(definition,)), event)
 
     _run_live_case(scenario, revision="0020")
+
+
+def test_live_extraction_profile_versions_are_immutable_and_audited() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        store = PostgreSQLExtractionProfiles(connection)
+        audit = PostgreSQLSecurityStore(connection)
+        grants = PostgreSQLRoleGrantStore(connection)
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        reader = Principal(uuid4(), PrincipalKind.USER)
+        author_role = Role(
+            "profile-author-fixture", frozenset({SAVE_EXTRACTION_PROFILE})
+        )
+        reader_role = Role(
+            "profile-reader-fixture", frozenset({READ_EXTRACTION_PROFILE})
+        )
+        for principal, role in ((actor, author_role), (reader, reader_role)):
+            assert await grants.grant(
+                RoleGrant(principal, role.name, AccessScope(ScopeKind.PLATFORM)),
+                actor=actor,
+                correlation_id=uuid4(),
+            )
+        profiles = ExtractionProfiles(
+            AuthorizationService((author_role, reader_role), grants), store, audit
+        )
+        profile = ExtractionProfile(
+            uuid4(),
+            "v1",
+            "Fixture",
+            "Profile fixture",
+            frozenset({PluginReference(uuid4(), "v2"), PluginReference(uuid4(), "v1")}),
+            frozenset({VariableId(uuid4())}),
+        )
+        newer = replace(profile, version="v2", excluded_variables=frozenset())
+        correlation = uuid4()
+        with pytest.raises(AuthorizationDenied):
+            await profiles.save(reader, profile, correlation_id=correlation)
+        assert (
+            await profiles.get(
+                reader, profile.id, profile.version, correlation_id=correlation
+            )
+            is None
+        )
+        assert await profiles.save(actor, profile, correlation_id=correlation)
+        assert not await profiles.save(actor, profile, correlation_id=correlation)
+        assert await profiles.save(actor, newer, correlation_id=correlation)
+        with pytest.raises(PersistenceConstraintViolation):
+            await profiles.save(
+                actor, replace(profile, name="Conflicting"), correlation_id=correlation
+            )
+        with pytest.raises(AuthorizationDenied):
+            await profiles.get(
+                actor, profile.id, profile.version, correlation_id=correlation
+            )
+        for expected in (profile, newer):
+            assert (
+                await profiles.get(
+                    reader, expected.id, expected.version, correlation_id=correlation
+                )
+                == expected
+            )
+
+        events = await connection.execute(
+            select(
+                security_audit_events.c.action, security_audit_events.c.outcome
+            ).where(security_audit_events.c.correlation_id == correlation)
+        )
+        assert sorted(tuple(row) for row in events) == sorted(
+            [
+                (SecurityAction.SAVE_EXTRACTION_PROFILE, AuditOutcome.DENIED),
+                (SecurityAction.SAVE_EXTRACTION_PROFILE, AuditOutcome.APPROVED),
+                (SecurityAction.SAVE_EXTRACTION_PROFILE, AuditOutcome.APPROVED),
+                (SecurityAction.READ_EXTRACTION_PROFILE, AuditOutcome.DENIED),
+            ]
+        )
+        pending = replace(profile, version="v3")
+        duplicate_event = SecurityAuditEvent(
+            uuid4(),
+            datetime.now(UTC),
+            SecurityAction.SAVE_EXTRACTION_PROFILE,
+            AuditOutcome.APPROVED,
+            correlation,
+            actor,
+            profile.id,
+        )
+        await audit.append(duplicate_event)
+        with pytest.raises(PersistenceUnavailable):
+            await store.save(pending, duplicate_event)
+        assert await store.get(pending.id, pending.version) is None
+
+    _run_live_case(scenario)
 
 
 def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:

@@ -462,3 +462,19 @@ variable_definition_claims = Table(
         name="fk_variable_definition_claim_plugin",
     ),
 )
+
+
+extraction_profiles = Table(
+    "extraction_profiles",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("version", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("description", Text, nullable=False),
+    Column("plugins", JSONB, nullable=False),
+    Column("excluded_variables", JSONB, nullable=False),
+    CheckConstraint(
+        "jsonb_typeof(plugins) = 'array' AND jsonb_typeof(excluded_variables) = 'array'",
+        name="ck_extraction_profiles_selection",
+    ),
+)
