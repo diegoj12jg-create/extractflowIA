@@ -212,7 +212,10 @@ from extractflowia.application.roles import (
     RoleChange,
     role_change_permission,
 )
-from extractflowia.application.schema_compiler import compile_schema
+from extractflowia.application.schema_compiler import (
+    SchemaCompilationError,
+    compile_schema,
+)
 from extractflowia.application.schema_snapshots import (
     READ_SCHEMA_SNAPSHOT,
     SAVE_SCHEMA_SNAPSHOT,
@@ -1962,12 +1965,17 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             ValueKind.DECIMAL,
             minimum_value=Decimal("0.1000000000000000001"),
         )
+        extra_definition = replace(
+            definition,
+            reference=VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            name="Extra fixture",
+        )
         plugin = PluginManifest(
             PluginReference(uuid4(), "v1"),
             "Fixture",
             "Fixture plugin",
             PluginCategory.DOMAIN,
-            (definition,),
+            (definition, extra_definition),
         )
         dependency = replace(
             plugin,
@@ -2033,6 +2041,49 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             )
             == schema
         )
+        selection = ExecutionSelection(
+            exclude_variables=frozenset({extra_definition.reference.variable_id}),
+        )
+        customized = ExtractionProfileReference(uuid4(), "v1")
+        selection_correlation = uuid4()
+        for expected_creation in (True, False):
+            assert (
+                await compatibility.save_selection(
+                    actor,
+                    profile_reference,
+                    selection,
+                    customized,
+                    name="Customized",
+                    description="Reusable selection fixture",
+                    correlation_id=selection_correlation,
+                )
+                is expected_creation
+            )
+        assert await compatibility.validate(
+            actor, customized, correlation_id=selection_correlation
+        ) == compile_schema(
+            profile, selection, (plugin, dependency), framework_version="v1"
+        )
+        assert await profile_store.get(profile.id, profile.version) == profile
+        invalid = ExtractionProfileReference(uuid4(), "v1")
+        with pytest.raises(SchemaCompilationError):
+            await compatibility.save_selection(
+                actor,
+                profile_reference,
+                ExecutionSelection(
+                    exclude_variables=frozenset(
+                        {
+                            definition.reference.variable_id,
+                            extra_definition.reference.variable_id,
+                        }
+                    )
+                ),
+                invalid,
+                name="Invalid",
+                description="Empty selection",
+                correlation_id=selection_correlation,
+            )
+        assert await profile_store.get(invalid.id, invalid.version) is None
         profile_defaults = ProjectProfileDefaults(
             AuthorizationService((role,), grants), profile_store, audit, compatibility
         )

@@ -213,3 +213,48 @@ class ExtractionProfileCompatibility:
             await self._plugins.available(),
             framework_version=self._framework_version,
         )
+
+    async def save_selection(
+        self,
+        actor: Principal,
+        source: ExtractionProfileReference,
+        selection: ExecutionSelection,
+        target: ExtractionProfileReference,
+        *,
+        name: str,
+        description: str,
+        correlation_id: UUID,
+    ) -> bool:
+        """Save a validated execution selection as an independent reusable profile."""
+        if target.id == source.id:
+            raise ExtractionProfileChangeError(
+                "A saved selection requires a distinct profile identity"
+            )
+        original = await self._profiles.get(
+            actor, source.id, source.version, correlation_id=correlation_id
+        )
+        if original is None:
+            raise ExtractionProfileChangeError(
+                "The source profile version is not registered"
+            )
+        available = await self._plugins.available()
+        schema = compile_schema(
+            original, selection, available, framework_version=self._framework_version
+        )
+        selected_plugins = (
+            original.plugins if selection.plugins is None else selection.plugins
+        )
+        selected_variables = {
+            item.definition.reference.variable_id for item in schema.variables
+        }
+        exclusions = frozenset(
+            definition.reference.variable_id
+            for manifest in available
+            if manifest.reference in selected_plugins
+            for definition in manifest.variables
+            if definition.reference.variable_id not in selected_variables
+        )
+        profile = ExtractionProfile(
+            target.id, target.version, name, description, selected_plugins, exclusions
+        )
+        return await self._profiles.save(actor, profile, correlation_id=correlation_id)
