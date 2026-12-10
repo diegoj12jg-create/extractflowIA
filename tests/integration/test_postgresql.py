@@ -45,6 +45,9 @@ from extractflowia.adapters.postgresql.artifact_retention import (
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
 from extractflowia.adapters.postgresql.audit import PostgreSQLSecurityAuditReader
 from extractflowia.adapters.postgresql.bootstrap import open_postgresql_research_storage
+from extractflowia.adapters.postgresql.configuration_storage import (
+    open_postgresql_configuration_storage,
+)
 from extractflowia.adapters.postgresql.connection import (
     PostgreSQLTransport,
     PostgreSQLVersionRange,
@@ -55,9 +58,6 @@ from extractflowia.adapters.postgresql.credentials import (
     PostgreSQLCredentialMetadataStore,
 )
 from extractflowia.adapters.postgresql.entity_groups import PostgreSQLEntityGroups
-from extractflowia.adapters.postgresql.execution_configurations import (
-    PostgreSQLExecutionConfigurations,
-)
 from extractflowia.adapters.postgresql.extraction_profiles import (
     PostgreSQLExtractionProfiles,
 )
@@ -98,7 +98,6 @@ from extractflowia.adapters.postgresql.schema import (
 from extractflowia.adapters.postgresql.schema import (
     entities as entity_table,
 )
-from extractflowia.adapters.postgresql.schema_snapshots import PostgreSQLSchemaSnapshots
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
 from extractflowia.adapters.postgresql.variable_results import (
     PostgreSQLVariableResultRepository,
@@ -1934,9 +1933,10 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             await work.entities.add(foreign)
         name = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(name, str)
-        store = await PostgreSQLSchemaSnapshots.open(
+        storage = await open_postgresql_configuration_storage(
             connection, schema=name, revision=_migration_head()
         )
+        store = storage.schemas
         audit = PostgreSQLSecurityStore(connection)
         grants = PostgreSQLRoleGrantStore(connection)
         actor = Principal(uuid4(), PrincipalKind.USER)
@@ -1985,7 +1985,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             category=PluginCategory.CORE,
         )
         plugin = replace(plugin, dependencies=(dependency.reference,))
-        plugin_store = PostgreSQLPluginCatalog(connection)
+        plugin_store = storage.plugins
         plugin_role = Role(
             "preflight-catalog-fixture",
             frozenset(
@@ -2017,7 +2017,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         profile = ExtractionProfile(
             uuid4(), "v1", "Fixture", "Fixture profile", frozenset({plugin.reference})
         )
-        profile_store = PostgreSQLExtractionProfiles(connection)
+        profile_store = storage.profiles
         profiles = ExtractionProfiles(
             AuthorizationService((plugin_role,), grants),
             profile_store,
@@ -2222,7 +2222,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             PreflightReadinessIssue.LIMIT_EXCEEDED,
         )
         assert diagnostic.limit is prepared.limits[0].field
-        configurations = PostgreSQLExecutionConfigurations(connection)
+        configurations = storage.configurations
         snapshot_id = SnapshotId(uuid4())
         preparation = ExecutionPreparation(
             AuthorizationService((role,), grants),
@@ -2448,6 +2448,70 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert [tuple(row) for row in result].count(
             ("save_schema_snapshot", "approved")
         ) == 1
+
+    _run_live_case(scenario)
+
+
+def test_live_configuration_storage_requires_workload_privileges() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        revision = _migration_head()
+        with pytest.raises(PostgreSQLNotReady) as stale:
+            await open_postgresql_configuration_storage(
+                connection, schema=schema, revision="0020"
+            )
+        assert stale.value.issue is ReadinessIssue.REVISION_MISMATCH
+
+        runtime_role = "extractflowia_configuration_" + uuid4().hex
+        await connection.execute(text(f'CREATE ROLE "{runtime_role}" NOLOGIN'))
+        await connection.execute(
+            text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{runtime_role}"')
+        )
+        permissions = (
+            ("SELECT", "alembic_version, entities"),
+            ("SELECT, UPDATE", "projects"),
+            ("SELECT, INSERT, UPDATE", "plugin_versions, project_profile_defaults"),
+            (
+                "SELECT, INSERT",
+                "variable_definition_claims, extraction_profiles, extraction_schema_snapshots, "
+                "execution_configurations, execution_configuration_entities",
+            ),
+        )
+        for privileges, tables in permissions:
+            await connection.execute(
+                text(f'GRANT {privileges} ON {tables} TO "{runtime_role}"')
+            )
+        await connection.execute(text(f'SET LOCAL ROLE "{runtime_role}"'))
+        with pytest.raises(PostgreSQLNotReady) as missing:
+            await open_postgresql_configuration_storage(
+                connection, schema=schema, revision=revision
+            )
+        assert missing.value.issue is ReadinessIssue.PRIVILEGE_MISSING
+        await connection.execute(text("RESET ROLE"))
+        await connection.execute(
+            text(f'GRANT INSERT ON security_audit_events TO "{runtime_role}"')
+        )
+        await connection.execute(text(f'SET LOCAL ROLE "{runtime_role}"'))
+        storage = await open_postgresql_configuration_storage(
+            connection, schema=schema, revision=revision
+        )
+        assert await storage.plugins.available() == ()
+        assert await storage.profiles.get(uuid4(), "v1") is None
+        profile = ExtractionProfile(
+            uuid4(), "v1", "Fixture", "Restricted runtime fixture", frozenset()
+        )
+        event = SecurityAuditEvent(
+            uuid4(),
+            datetime.now(UTC),
+            SecurityAction.SAVE_EXTRACTION_PROFILE,
+            AuditOutcome.APPROVED,
+            uuid4(),
+            Principal(uuid4(), PrincipalKind.USER),
+            profile.id,
+        )
+        assert await storage.profiles.save(profile, event)
+        assert await storage.profiles.get(profile.id, profile.version) == profile
 
     _run_live_case(scenario)
 
