@@ -3,6 +3,7 @@
 from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import IntEnum, StrEnum
+from typing import Protocol
 from uuid import UUID
 
 from extractflowia.domain.identity import (
@@ -110,3 +111,9 @@ class OperationalEvent:
         if self.duration_ms is not None:
             document["duration_ms"] = self.duration_ms
         return document
+
+
+class OperationalEventDestination(Protocol):
+    async def write(self, event: OperationalEvent) -> None:
+        """Deliver one optional event. Implementations must honor cancellation."""
+        ...
