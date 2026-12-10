@@ -22,7 +22,17 @@ from extractflowia.ports.persistence import (
     ProjectUnitOfWork,
 )
 
+from .readiness import (
+    PostgreSQLNotReady,
+    PostgreSQLReadinessRequirement,
+    ReadinessIssue,
+    RequiredTableAccess,
+    TablePrivilege,
+    require_postgresql_readiness,
+)
 from .schema import entities, projects
+
+_PROJECT_PRIVILEGES = frozenset({TablePrivilege.SELECT, TablePrivilege.INSERT})
 
 
 class PostgreSQLProjectPersistence:
@@ -32,6 +42,33 @@ class PostgreSQLProjectPersistence:
         self._sessions = async_sessionmaker(
             bind, close_resets_only=False, join_transaction_mode="create_savepoint"
         )
+
+    @classmethod
+    async def open(
+        cls, bind: AsyncEngine | AsyncConnection, *, schema: str, revision: str
+    ) -> "PostgreSQLProjectPersistence":
+        """Verify storage before exposing the project and entity repositories."""
+        persistence = cls(bind)
+        requirement = PostgreSQLReadinessRequirement(
+            schema,
+            revision,
+            (
+                RequiredTableAccess(projects.name, _PROJECT_PRIVILEGES),
+                RequiredTableAccess(entities.name, _PROJECT_PRIVILEGES),
+            ),
+        )
+        try:
+            if isinstance(bind, AsyncEngine):
+                async with bind.connect() as connection:
+                    await require_postgresql_readiness(connection, requirement)
+            else:
+                await require_postgresql_readiness(bind, requirement)
+        except SQLAlchemyError:
+            # Pool and driver errors can contain connection details.
+            pass
+        else:
+            return persistence
+        raise PostgreSQLNotReady(ReadinessIssue.CHECK_FAILED)
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[ProjectUnitOfWork]:

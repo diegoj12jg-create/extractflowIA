@@ -180,7 +180,11 @@ def test_integration_url_rejects_non_local_or_non_test_targets(url: str) -> None
 
 
 async def _project_roundtrip(connection: AsyncConnection) -> None:
-    persistence = PostgreSQLProjectPersistence(connection)
+    schema = await connection.scalar(text("SELECT current_schema()"))
+    assert isinstance(schema, str)
+    persistence = await PostgreSQLProjectPersistence.open(
+        connection, schema=schema, revision=_migration_head()
+    )
     now = datetime(2026, 1, 1, tzinfo=UTC)
     project = Project(ProjectId(uuid4()), "Fixture project", now, now)
     entity = Entity(
@@ -1134,6 +1138,12 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
             assert health.schema == profile.schema
             assert await check_postgresql_health(engine) == health
             assert reads == ["FIXTURE_DB"]
+            with pytest.raises(PostgreSQLNotReady) as failure:
+                await PostgreSQLProjectPersistence.open(
+                    engine, schema=profile.schema, revision=_migration_head()
+                )
+            assert failure.value.issue is ReadinessIssue.TABLE_UNAVAILABLE
+            assert await check_postgresql_health(engine) == health
             await engine.dispose()
             assert await check_postgresql_health(engine) == health
             assert reads == ["FIXTURE_DB", "FIXTURE_DB"]
@@ -1145,12 +1155,9 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
 
 def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> None:
     async def scenario(connection: AsyncConnection) -> None:
-        head = ScriptDirectory.from_config(
-            Config(str(_ROOT / "alembic.ini"))
-        ).get_current_head()
+        head = _migration_head()
         schema = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(schema, str)
-        assert head is not None
         read_projects = RequiredTableAccess(
             "projects", frozenset({TablePrivilege.SELECT})
         )
@@ -1182,7 +1189,21 @@ def test_live_postgresql_checks_schema_revision_and_workload_privileges() -> Non
             )
         assert failure.value.issue is ReadinessIssue.PRIVILEGE_MISSING
 
+        with pytest.raises(PostgreSQLNotReady) as failure:
+            await PostgreSQLProjectPersistence.open(
+                connection, schema=schema, revision=head
+            )
+        assert failure.value.issue is ReadinessIssue.PRIVILEGE_MISSING
+
     _run_live_case(scenario)
+
+
+def _migration_head() -> str:
+    head = ScriptDirectory.from_config(
+        Config(str(_ROOT / "alembic.ini"))
+    ).get_current_head()
+    assert head is not None
+    return head
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:
