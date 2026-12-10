@@ -167,3 +167,22 @@ def test_recovery_permissions_do_not_imply_metadata_inspection(
             operations.inspect(ACTOR, PROJECT, ARTIFACT, correlation_id=CORRELATION)
         )
     registration.find.assert_not_awaited()
+
+
+def test_inspection_does_not_permit_access_to_artifact_bytes() -> None:
+    grants = Grants(INSPECT_ARTIFACT)
+    registration = AsyncMock(spec=ArtifactRegistration)
+    audit = AsyncMock(spec=SecurityAuditStore)
+    operations = ArtifactOperations(
+        AuthorizationService((grants.role,), grants), registration, audit
+    )
+    destination = BytesIO()
+    with pytest.raises(AuthorizationDenied):
+        asyncio.run(
+            operations.read(
+                ACTOR, PROJECT, ARTIFACT, destination, correlation_id=CORRELATION
+            )
+        )
+    assert destination.getvalue() == b""
+    registration.read.assert_not_awaited()
+    assert audit.append.await_args.args[0].action is SecurityAction.READ_ARTIFACT

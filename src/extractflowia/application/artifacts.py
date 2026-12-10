@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from threading import Event
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
@@ -36,6 +37,8 @@ from extractflowia.security.authorization import (
 
 REGISTER_ARTIFACT = Permission("artifact", "register")
 INSPECT_ARTIFACT = Permission("artifact", "inspect")
+READ_ARTIFACT = Permission("artifact", "read")
+_READ_CHUNK_SIZE = 64 * 1024
 LIST_PENDING_ARTIFACTS = Permission("artifact", "list_pending")
 RECONCILE_ARTIFACT = Permission("artifact", "reconcile")
 
@@ -124,6 +127,46 @@ class ArtifactRegistration:
             if record is not None and record.store_name == self._store_name
             else None
         )
+
+    async def read(
+        self, project_id: ProjectId, artifact_id: ArtifactId, destination: BinaryIO
+    ) -> ArtifactReference:
+        record = await self.find(project_id, artifact_id)
+        if record is None or record.reference is None:
+            raise ArtifactUnavailable("Confirmed artifact content is unavailable")
+        await self._take_slot()
+        cancelled = Event()
+        try:
+            return await self._run_file_work(
+                partial(self._copy_content, record.reference, destination, cancelled)
+            )
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def _copy_content(
+        self, reference: ArtifactReference, destination: BinaryIO, cancelled: Event
+    ) -> ArtifactReference:
+        with self._store.open_verified(reference) as source:
+            try:
+                while chunk := source.read(_READ_CHUNK_SIZE):
+                    remaining = memoryview(chunk)
+                    while remaining:
+                        if cancelled.is_set():
+                            raise ArtifactUnavailable("Artifact delivery was cancelled")
+                        written = destination.write(remaining)
+                        if type(written) is not int or not 0 < written <= len(
+                            remaining
+                        ):
+                            raise OSError(
+                                "Artifact destination did not accept its bytes"
+                            )
+                        remaining = remaining[written:]
+            except OSError:
+                pass
+            else:
+                return reference
+        raise ArtifactUnavailable("Artifact content could not be delivered")
 
     async def list_pending(
         self, project_id: ProjectId, *, before: datetime, limit: int
@@ -218,6 +261,26 @@ class ArtifactOperations:
             artifact_id,
         )
         return await self._registration.find(project_id, artifact_id)
+
+    async def read(
+        self,
+        actor: Principal,
+        project_id: ProjectId,
+        artifact_id: ArtifactId,
+        destination: BinaryIO,
+        *,
+        correlation_id: UUID,
+    ) -> ArtifactReference:
+        """Write verified content into a response stream owned by the authorized caller."""
+        await self._require(
+            actor,
+            project_id,
+            READ_ARTIFACT,
+            SecurityAction.READ_ARTIFACT,
+            correlation_id,
+            artifact_id,
+        )
+        return await self._registration.read(project_id, artifact_id, destination)
 
     async def list_pending(
         self,

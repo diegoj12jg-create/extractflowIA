@@ -19,6 +19,7 @@ class SecurityAction(StrEnum):
     REVOKE_ROLE = "revoke_role"
     REGISTER_ARTIFACT = "register_artifact"
     INSPECT_ARTIFACT = "inspect_artifact"
+    READ_ARTIFACT = "read_artifact"
     LIST_PENDING_ARTIFACTS = "list_pending_artifacts"
     RECONCILE_ARTIFACT = "reconcile_artifact"
 

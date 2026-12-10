@@ -34,6 +34,10 @@ class ArtifactUnavailable(RuntimeError):
     """The artifact store cannot complete the requested operation."""
 
 
+class ArtifactAlreadyExists(ArtifactUnavailable):
+    """The store will not replace an existing artifact identity."""
+
+
 class ArtifactIntegrityError(ValueError):
     """The stored artifact is missing or differs from its trusted reference."""
 

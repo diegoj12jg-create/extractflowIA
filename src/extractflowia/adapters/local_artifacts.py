@@ -11,6 +11,7 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from extractflowia.ports.artifacts import (
+    ArtifactAlreadyExists,
     ArtifactId,
     ArtifactIntegrityError,
     ArtifactLimitExceeded,
@@ -48,19 +49,15 @@ class LocalArtifactStore:
                 output.flush()
                 os.fsync(output.fileno())
                 # Publish only complete content and never replace an existing object.
-                os.link(
-                    name,
-                    artifact_id.hex,
-                    src_dir_fd=directory,
-                    dst_dir_fd=directory,
-                    follow_symlinks=False,
-                )
+                _publish_link(directory, name, artifact_id.hex)
                 os.fsync(directory)
+        except ArtifactAlreadyExists:
+            raise
         except OSError:
-            pass
+            error = ArtifactUnavailable("Artifact could not be stored")
         else:
             return ArtifactReference(artifact_id, size, digest)
-        raise ArtifactUnavailable("Artifact could not be stored")
+        raise error
 
     @contextmanager
     def open_verified(self, reference: ArtifactReference) -> Iterator[BinaryIO]:
@@ -161,3 +158,19 @@ def _copy_with_digest(
         output.write(chunk)
         digest.update(chunk)
     return size, digest.hexdigest()
+
+
+def _publish_link(directory: int, staged: str, target: str) -> None:
+    try:
+        os.link(
+            staged,
+            target,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+            follow_symlinks=False,
+        )
+    except FileExistsError:
+        pass
+    else:
+        return
+    raise ArtifactAlreadyExists("Artifact identity already exists")

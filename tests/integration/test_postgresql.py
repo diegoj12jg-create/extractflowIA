@@ -42,6 +42,7 @@ from extractflowia.application.accounts import (
 )
 from extractflowia.application.artifacts import (
     INSPECT_ARTIFACT,
+    READ_ARTIFACT,
     REGISTER_ARTIFACT,
     ArtifactOperations,
     ArtifactRegistration,
@@ -553,7 +554,8 @@ async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -
     bootstrap = Principal(uuid4(), PrincipalKind.USER)
     roles = PostgreSQLRoleGrantStore(connection)
     role = Role(
-        "fixture-artifact-writer", frozenset({REGISTER_ARTIFACT, INSPECT_ARTIFACT})
+        "fixture-artifact-writer",
+        frozenset({REGISTER_ARTIFACT, INSPECT_ARTIFACT, READ_ARTIFACT}),
     )
     assert await roles.grant(
         RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, first.id)),
@@ -589,6 +591,14 @@ async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -
         await operations.inspect(actor, first.id, ready.id, correlation_id=correlation)
         == ready
     )
+    output = BytesIO()
+    assert (
+        await operations.read(
+            actor, first.id, ready.id, output, correlation_id=correlation
+        )
+        == ready.reference
+    )
+    assert output.getvalue() == payload
     audit = await connection.execute(
         select(
             security_audit_events.c.action,
@@ -600,6 +610,7 @@ async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -
         ("register_artifact", "denied", second.id),
         ("register_artifact", "approved", first.id),
         ("inspect_artifact", "approved", ready.id),
+        ("read_artifact", "approved", ready.id),
     }
     assert ready.reference is not None
     assert ready.reference.sha256 == sha256(payload).hexdigest()
@@ -623,6 +634,12 @@ async def _artifact_roundtrip(connection: AsyncConnection, *, directory: Path) -
     candidate = ArtifactReference(pending.id, 0, sha256(b"").hexdigest())
     assert not await catalog.confirm(second.id, candidate)
     assert await catalog.find(first.id, pending.id) == pending
+    blocked_output = BytesIO()
+    with pytest.raises(ArtifactUnavailable):
+        await operations.read(
+            actor, first.id, pending.id, blocked_output, correlation_id=uuid4()
+        )
+    assert blocked_output.getvalue() == b""
 
     with pytest.raises(ArtifactLimitExceeded):
         await registration.register(
