@@ -112,6 +112,7 @@ from extractflowia.application.roles import (
     RoleChange,
     role_change_permission,
 )
+from extractflowia.application.telemetry import TelemetryBuffer
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import (
     EntityId,
@@ -146,6 +147,12 @@ from extractflowia.ports.artifacts import (
     ArtifactReference,
     ArtifactRetained,
     ArtifactUnavailable,
+)
+from extractflowia.ports.observability import (
+    OperationalEvent,
+    OperationalEventType,
+    OperationContext,
+    OperationTelemetry,
 )
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
@@ -1992,12 +1999,30 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
         finally:
             await rotating.dispose()
 
+        buffer = TelemetryBuffer(4)
+        context = OperationContext(uuid4())
+        telemetry = OperationTelemetry(context, buffer)
         with pytest.raises(PostgreSQLNotReady) as failure:
             async with open_postgresql_research_storage(
-                profile, secrets, access, revision=_migration_head()
+                profile,
+                secrets,
+                access,
+                revision=_migration_head(),
+                telemetry=telemetry,
             ):
                 pytest.fail("An unmigrated database must not expose repositories")
         assert failure.value.issue is ReadinessIssue.TABLE_UNAVAILABLE
+
+        unavailable_secrets = SecretManager(reader, Policy(), {})
+        with pytest.raises(PersistenceUnavailable):
+            async with open_postgresql_research_storage(
+                profile,
+                unavailable_secrets,
+                access,
+                revision=_migration_head(),
+                telemetry=telemetry,
+            ):
+                pytest.fail("Unavailable credentials must not expose repositories")
 
         fixture_engine = create_postgresql_engine(profile, secrets, access)
         try:
@@ -2024,6 +2049,7 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
                     access,
                     revision=_migration_head(),
                     versions=PostgreSQLVersionRange(version, version + 1),
+                    telemetry=telemetry,
                 ) as storage:
                     now = datetime.now(UTC)
                     project = Project(ProjectId(uuid4()), "Bootstrap fixture", now, now)
@@ -2043,6 +2069,21 @@ def test_live_postgresql_profile_resolves_the_credential_and_checks_health() -> 
                     )
         finally:
             await fixture_engine.dispose()
+
+        recorded: list[OperationalEvent] = []
+
+        class Destination:
+            async def write(self, event: OperationalEvent) -> None:
+                recorded.append(event)
+
+        assert await buffer.drain(Destination(), max_events=5) == 3
+        assert [event.type for event in recorded] == [
+            OperationalEventType.STORAGE_INCOMPATIBLE,
+            OperationalEventType.STORAGE_UNAVAILABLE,
+            OperationalEventType.STORAGE_READY,
+        ]
+        assert {event.context for event in recorded} == {context}
+        assert all(event.duration_ms is not None for event in recorded)
 
     asyncio.run(scenario())
 

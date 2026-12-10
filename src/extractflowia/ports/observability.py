@@ -1,10 +1,10 @@
 """Typed technical events independent of authoritative records and storage adapters."""
 
 from dataclasses import dataclass, fields
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from extractflowia.domain.identity import (
     EntityId,
@@ -111,6 +111,42 @@ class OperationalEvent:
         if self.duration_ms is not None:
             document["duration_ms"] = self.duration_ms
         return document
+
+
+class OperationalEventPublisher(Protocol):
+    def offer(self, event: OperationalEvent) -> bool:
+        """Attempt to enqueue an event without blocking."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class OperationTelemetry:
+    context: OperationContext
+    publisher: OperationalEventPublisher
+
+    def record(
+        self,
+        event_type: OperationalEventType,
+        severity: Severity,
+        component: Component,
+        *,
+        duration_ms: int | None = None,
+    ) -> None:
+        try:
+            self.publisher.offer(
+                OperationalEvent(
+                    uuid4(),
+                    datetime.now(UTC),
+                    severity,
+                    event_type,
+                    component,
+                    self.context,
+                    duration_ms,
+                )
+            )
+        except Exception:
+            # A technical event cannot replace or block the operation it describes.
+            pass
 
 
 class OperationalEventDestination(Protocol):
