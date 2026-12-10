@@ -3,10 +3,21 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from hmac import digest
+from uuid import UUID, uuid4
 
-from sqlalchemy import Interval, case, func, insert, literal, or_, select
+from sqlalchemy import (
+    Interval,
+    case,
+    delete,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -20,12 +31,18 @@ from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
 )
+from extractflowia.security.audit import (
+    AuditOutcome,
+    SecurityAction,
+    SecurityAuditEvent,
+)
 from extractflowia.security.authentication import LoginAccount
 from extractflowia.security.authorization import Principal, PrincipalKind
 from extractflowia.security.passwords import PasswordHash
 from extractflowia.security.secrets import SecretValue
 
-from .schema import login_accounts, login_attempts
+from .schema import login_accounts, login_attempts, sessions
+from .security import security_audit_insert
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +114,85 @@ class PostgreSQLLoginStore:
             if not await self._take(database, client_key, self._limits.per_client):
                 return False
             return await self._take(database, account_key, self._limits.per_account)
+
+    async def set_active(
+        self,
+        principal_id: UUID,
+        active: bool,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        """Apply an authorized status change, session revocation and audit in one transaction."""
+        if type(active) is not bool:
+            raise ValueError("Account status must be a boolean")
+        async with self._transaction() as database:
+            changed = await database.scalar(
+                update(login_accounts)
+                .where(
+                    login_accounts.c.principal_id == principal_id,
+                    login_accounts.c.active.is_distinct_from(active),
+                )
+                .values(active=active)
+                .returning(login_accounts.c.principal_id)
+            )
+            if changed is None:
+                return False
+            if not active:
+                await database.execute(
+                    update(sessions)
+                    .where(
+                        sessions.c.principal_id == principal_id,
+                        sessions.c.revoked_at.is_(None),
+                    )
+                    .values(
+                        revoked_at=func.greatest(
+                            func.statement_timestamp(), sessions.c.issued_at
+                        )
+                    )
+                )
+            action = (
+                SecurityAction.ENABLE_ACCOUNT
+                if active
+                else SecurityAction.DISABLE_ACCOUNT
+            )
+            await database.execute(
+                security_audit_insert(
+                    SecurityAuditEvent(
+                        uuid4(),
+                        datetime.now(UTC),
+                        action,
+                        AuditOutcome.APPROVED,
+                        correlation_id,
+                        actor,
+                        principal_id,
+                    )
+                )
+            )
+            return True
+
+    async def purge_expired_attempts(self, *, batch_size: int) -> int:
+        """Delete a bounded batch of expired counters without waiting for active updates."""
+        if type(batch_size) is not int or not 1 <= batch_size <= 10_000:
+            raise ValueError("Counter cleanup batch size must be between 1 and 10000")
+        now = func.statement_timestamp()
+        candidates = (
+            select(login_attempts.c.key_digest)
+            .where(login_attempts.c.expires_at <= now)
+            .order_by(login_attempts.c.expires_at, login_attempts.c.key_digest)
+            .limit(batch_size)
+            .with_for_update(skip_locked=True)
+        )
+        async with self._transaction() as database:
+            result = await database.execute(
+                delete(login_attempts)
+                .where(
+                    login_attempts.c.key_digest.in_(candidates),
+                    login_attempts.c.expires_at <= now,
+                )
+                .returning(login_attempts.c.key_digest)
+            )
+            return len(result.scalars().all())
 
     async def _take(self, database: AsyncSession, key: bytes, limit: int) -> bool:
         now = func.statement_timestamp()

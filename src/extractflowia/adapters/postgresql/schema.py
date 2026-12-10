@@ -6,6 +6,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     MetaData,
@@ -51,7 +52,7 @@ sessions = Table(
     "sessions",
     metadata,
     Column("id", Uuid, primary_key=True),
-    Column("principal_id", Uuid, nullable=False),
+    Column("principal_id", Uuid, nullable=False, index=True),
     Column("token_digest", LargeBinary, nullable=False),
     Column("issued_at", DateTime(timezone=True), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False),
@@ -74,6 +75,7 @@ security_audit_events = Table(
     Column("correlation_id", Uuid, nullable=False, index=True),
     Column("actor_id", Uuid),
     Column("actor_kind", Text),
+    Column("resource_id", Uuid),
     CheckConstraint(
         "(actor_id IS NULL) = (actor_kind IS NULL)", name="ck_security_audit_actor_pair"
     ),
@@ -110,4 +112,11 @@ login_attempts = Table(
         "octet_length(key_digest) = 32", name="ck_login_attempts_digest_length"
     ),
     CheckConstraint("attempt_count > 0", name="ck_login_attempts_positive_count"),
+)
+
+
+Index(
+    "ix_login_attempts_expiry_digest",
+    login_attempts.c.expires_at,
+    login_attempts.c.key_digest,
 )

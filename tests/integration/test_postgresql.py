@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from os import getenv
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -46,7 +47,11 @@ from extractflowia.security.authentication import (
 from extractflowia.security.authorization import Principal, PrincipalKind
 from extractflowia.security.passwords import PasswordCredentials
 from extractflowia.security.secrets import SecretValue
-from extractflowia.security.sessions import InvalidSession, SessionService
+from extractflowia.security.sessions import (
+    InvalidSession,
+    SessionService,
+    SessionUnavailable,
+)
 
 _ROOT = Path(__file__).resolve().parents[2]
 _TEST_URL = "EXTRACTFLOWIA_TEST_POSTGRES_URL"
@@ -127,6 +132,19 @@ async def _project_roundtrip(connection: AsyncConnection) -> None:
 async def _security_roundtrip(connection: AsyncConnection) -> None:
     store = PostgreSQLSecurityStore(connection)
     actor = Principal(uuid4(), PrincipalKind.USER)
+    accounts = PostgreSQLLoginStore(
+        connection,
+        LoginAttemptLimits(1, 1, timedelta(minutes=1)),
+        SecretValue(bytes(range(32))),
+    )
+    await accounts.create(
+        LoginAccount(
+            "session-fixture",
+            actor,
+            PasswordCredentials().hash("fixture password"),
+            True,
+        )
+    )
     now = datetime(2026, 1, 1, tzinfo=UTC)
     session_service = SessionService(store, timedelta(minutes=10), clock=lambda: now)
     issued = await session_service.issue_for_authenticated_user(actor)
@@ -232,10 +250,89 @@ async def _login_roundtrip(connection: AsyncConnection) -> None:
     assert await sessions.authenticate(renewed.session.token.reveal()) == actor
 
 
+async def _account_maintenance(connection: AsyncConnection) -> None:
+    accounts = PostgreSQLLoginStore(
+        connection,
+        LoginAttemptLimits(2, 2, timedelta(minutes=5)),
+        SecretValue(bytes(range(32))),
+    )
+    store = PostgreSQLSecurityStore(connection)
+    sessions = SessionService(store, timedelta(minutes=10))
+    user = Principal(uuid4(), PrincipalKind.USER)
+    administrator = Principal(uuid4(), PrincipalKind.USER)
+    await accounts.create(
+        LoginAccount(
+            "maintenance-fixture",
+            user,
+            PasswordCredentials().hash("fixture password"),
+            True,
+        )
+    )
+    issued = await sessions.issue_for_authenticated_user(user)
+    token = issued.token.reveal()
+    correlation = uuid4()
+    existing = SecurityAuditEvent(
+        uuid4(),
+        datetime.now(UTC),
+        SecurityAction.AUTHENTICATE,
+        AuditOutcome.APPROVED,
+        correlation,
+        user,
+    )
+    await store.append(existing)
+    with patch(
+        "extractflowia.adapters.postgresql.login.uuid4", return_value=existing.id
+    ):
+        with pytest.raises(PersistenceConstraintViolation):
+            await accounts.set_active(
+                user.id, False, actor=administrator, correlation_id=correlation
+            )
+    assert await sessions.authenticate(token) == user
+
+    assert await accounts.set_active(
+        user.id, False, actor=administrator, correlation_id=correlation
+    )
+    assert not await accounts.set_active(
+        user.id, False, actor=administrator, correlation_id=correlation
+    )
+    with pytest.raises(InvalidSession):
+        await sessions.authenticate(token)
+    with pytest.raises(SessionUnavailable):
+        await sessions.issue_for_authenticated_user(user)
+    assert await accounts.set_active(
+        user.id, True, actor=administrator, correlation_id=correlation
+    )
+    with pytest.raises(InvalidSession):
+        await sessions.authenticate(token)
+    assert (await sessions.issue_for_authenticated_user(user)).id != issued.id
+
+    audit = await connection.execute(
+        select(security_audit_events).where(
+            security_audit_events.c.resource_id == user.id
+        )
+    )
+    assert {(row.action, row.actor_id, row.correlation_id) for row in audit} == {
+        ("disable_account", administrator.id, correlation),
+        ("enable_account", administrator.id, correlation),
+    }
+
+    assert await accounts.take_attempt("old-account", "old-client")
+    await connection.execute(
+        update(login_attempts).values(expires_at=func.statement_timestamp())
+    )
+    assert await accounts.take_attempt("fresh-account", "fresh-client")
+    assert await accounts.purge_expired_attempts(batch_size=1) == 1
+    assert await accounts.purge_expired_attempts(batch_size=5) == 1
+    assert await accounts.purge_expired_attempts(batch_size=5) == 0
+    assert (
+        await connection.scalar(select(func.count()).select_from(login_attempts)) == 2
+    )
+
+
 @pytest.mark.parametrize(
     "case",
-    [_project_roundtrip, _security_roundtrip, _login_roundtrip],
-    ids=["projects", "security", "login"],
+    [_project_roundtrip, _security_roundtrip, _login_roundtrip, _account_maintenance],
+    ids=["projects", "security", "account-login", "maintenance"],
 )
 def test_live_postgresql_transactions(
     case: Callable[[AsyncConnection], Awaitable[None]],

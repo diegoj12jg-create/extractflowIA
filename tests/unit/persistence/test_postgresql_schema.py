@@ -11,7 +11,7 @@ from extractflowia.adapters.postgresql.schema import metadata
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_initial_migration_matches_adapter_schema_without_contacting_database() -> None:
+def test_migrations_match_adapter_schema_without_contacting_database() -> None:
     output = StringIO()
     config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
     command.upgrade(config, "head", sql=True)
@@ -20,7 +20,13 @@ def test_initial_migration_matches_adapter_schema_without_contacting_database() 
     dialect = MigrationContext.configure(dialect_name="postgresql").dialect
     for table in metadata.sorted_tables:
         ddl = str(CreateTable(table).compile(dialect=dialect))
-        assert " ".join(ddl.split()) + ";" in sql
+        expected = " ".join(ddl.split()) + ";"
+        if table.name == "security_audit_events":
+            assert (
+                "ALTER TABLE security_audit_events ADD COLUMN resource_id UUID;" in sql
+            )
+            expected = expected.replace("resource_id UUID, ", "")
+        assert expected in sql
         for index in table.indexes:
             index_ddl = str(CreateIndex(index).compile(dialect=dialect))
             assert " ".join(index_ddl.split()) + ";" in sql

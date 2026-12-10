@@ -12,13 +12,14 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
 )
+from sqlalchemy.sql.dml import Insert
 
 from extractflowia.ports.persistence import PersistenceUnavailable
 from extractflowia.security.audit import SecurityAuditEvent
 from extractflowia.security.authorization import Principal, PrincipalKind
 from extractflowia.security.sessions import SessionRecord
 
-from .schema import security_audit_events, sessions
+from .schema import login_accounts, security_audit_events, sessions
 
 
 class PostgreSQLSecurityStore:
@@ -33,6 +34,13 @@ class PostgreSQLSecurityStore:
 
     async def create(self, session: SessionRecord) -> None:
         async with self._transaction() as database:
+            account = await database.scalar(
+                select(login_accounts.c.active)
+                .where(login_accounts.c.principal_id == session.principal.id)
+                .with_for_update()
+            )
+            if account is not True:
+                raise PersistenceUnavailable("Session requires an active login account")
             await database.execute(
                 insert(sessions).values(
                     id=session.id,
@@ -73,19 +81,7 @@ class PostgreSQLSecurityStore:
 
     async def append(self, event: SecurityAuditEvent) -> None:
         async with self._transaction() as database:
-            await database.execute(
-                insert(security_audit_events).values(
-                    id=event.id,
-                    occurred_at=event.occurred_at,
-                    action=event.action.value,
-                    outcome=event.outcome.value,
-                    correlation_id=event.correlation_id,
-                    actor_id=event.actor.id if event.actor is not None else None,
-                    actor_kind=event.actor.kind.value
-                    if event.actor is not None
-                    else None,
-                )
-            )
+            await database.execute(security_audit_insert(event))
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncSession]:
@@ -98,3 +94,16 @@ class PostgreSQLSecurityStore:
         else:
             return
         raise PersistenceUnavailable("PostgreSQL security operation could not complete")
+
+
+def security_audit_insert(event: SecurityAuditEvent) -> Insert:
+    return insert(security_audit_events).values(
+        id=event.id,
+        occurred_at=event.occurred_at,
+        action=event.action.value,
+        outcome=event.outcome.value,
+        correlation_id=event.correlation_id,
+        actor_id=event.actor.id if event.actor is not None else None,
+        actor_kind=event.actor.kind.value if event.actor is not None else None,
+        resource_id=event.resource_id,
+    )

@@ -13,6 +13,8 @@ from .authorization import Principal
 
 class SecurityAction(StrEnum):
     AUTHENTICATE = "authenticate"
+    ENABLE_ACCOUNT = "enable_account"
+    DISABLE_ACCOUNT = "disable_account"
 
 
 class AuditOutcome(StrEnum):
@@ -28,6 +30,7 @@ class SecurityAuditEvent:
     outcome: AuditOutcome
     correlation_id: UUID
     actor: Principal | None
+    resource_id: UUID | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "occurred_at", timestamp_utc(self.occurred_at))
