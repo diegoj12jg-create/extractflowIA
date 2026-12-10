@@ -10,6 +10,7 @@ from hashlib import sha256
 from io import BytesIO
 from os import getenv
 from pathlib import Path
+from traceback import format_exception
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -326,11 +327,15 @@ async def _login_roundtrip(connection: AsyncConnection) -> None:
         "fixture-login", actor, passwords.hash(password), active=True
     )
     await accounts.create(account)
-    with pytest.raises(PersistenceConstraintViolation):
+    with pytest.raises(PersistenceConstraintViolation) as failure:
         await accounts.create(
             replace(account, principal=Principal(uuid4(), PrincipalKind.USER))
         )
     assert await accounts.find(account.login_name) == account
+    rendered = "".join(format_exception(failure.value))
+    assert account.login_name not in rendered
+    assert account.password_hash.encoded not in rendered
+    assert "UniqueViolation" not in rendered
 
     sessions = SessionService(security, timedelta(minutes=10))
     service = AuthenticationService(

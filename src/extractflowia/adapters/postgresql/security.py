@@ -135,7 +135,9 @@ class PostgreSQLSecurityStore:
             pass
         else:
             return
-        raise PersistenceUnavailable("PostgreSQL security operation could not complete")
+        raise PersistenceUnavailable(
+            "PostgreSQL security operation could not complete"
+        ) from None
 
 
 def security_audit_insert(event: SecurityAuditEvent) -> Insert:

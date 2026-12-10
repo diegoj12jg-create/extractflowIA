@@ -201,7 +201,7 @@ class PostgreSQLArtifactCatalog:
             )
         else:
             return
-        raise error
+        raise error from None
 
 
 def _record(row: RowMapping, project_id: ProjectId) -> ArtifactRecord:

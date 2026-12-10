@@ -127,7 +127,7 @@ class PostgreSQLVariableResultRepository:
             error = PersistenceUnavailable("Variable result could not be stored")
         else:
             return
-        raise error
+        raise error from None
 
     async def get(
         self, project_id: ProjectId, result_id: VariableResultId
@@ -144,7 +144,7 @@ class PostgreSQLVariableResultRepository:
                 return _from_row(row) if row is not None else None
         except (SQLAlchemyError, ValueError, TypeError):
             pass
-        raise PersistenceUnavailable("Variable result could not be read")
+        raise PersistenceUnavailable("Variable result could not be read") from None
 
     async def list_for_definition(
         self,
@@ -177,7 +177,7 @@ class PostgreSQLVariableResultRepository:
                 return VariableResultPage(items, cursor)
         except (SQLAlchemyError, ValueError, TypeError):
             pass
-        raise PersistenceUnavailable("Variable results could not be read")
+        raise PersistenceUnavailable("Variable results could not be read") from None
 
 
 def _from_row(row: RowMapping) -> VariableResult:

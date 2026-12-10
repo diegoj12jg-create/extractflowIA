@@ -204,4 +204,4 @@ class PostgreSQLRoleGrantStore:
             )
         else:
             return
-        raise error
+        raise error from None

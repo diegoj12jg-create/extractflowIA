@@ -291,4 +291,4 @@ class PostgreSQLLoginStore:
             )
         else:
             return
-        raise error
+        raise error from None

@@ -316,4 +316,6 @@ class PostgreSQLArtifactRetention:
             pass
         else:
             return
-        raise PersistenceUnavailable("PostgreSQL artifact retention could not complete")
+        raise PersistenceUnavailable(
+            "PostgreSQL artifact retention could not complete"
+        ) from None
