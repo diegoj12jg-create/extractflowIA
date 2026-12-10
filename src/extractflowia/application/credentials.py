@@ -218,6 +218,7 @@ class CredentialAdministration:
                     correlation_id,
                     actor,
                     reference.id,
+                    credential_version=reference.version,
                 )
             )
         except Exception:

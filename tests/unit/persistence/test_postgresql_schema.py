@@ -4,7 +4,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
-from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.schema import AddConstraint, CheckConstraint, CreateIndex, CreateTable
 
 from extractflowia.adapters.postgresql.schema import metadata
 
@@ -26,6 +26,25 @@ def test_migrations_match_adapter_schema_without_contacting_database() -> None:
                 "ALTER TABLE security_audit_events ADD COLUMN resource_id UUID;" in sql
             )
             expected = expected.replace("resource_id UUID, ", "")
+            for column in ("credential_version", "previous_credential_version"):
+                assert (
+                    f"ALTER TABLE security_audit_events ADD COLUMN {column} BIGINT;"
+                    in sql
+                )
+                expected = expected.replace(f" {column} BIGINT,", "")
+            for constraint in table.constraints:
+                if not isinstance(
+                    constraint, CheckConstraint
+                ) or constraint.name not in {
+                    "ck_security_audit_credential_version",
+                    "ck_security_audit_previous_credential_version",
+                }:
+                    continue
+                ddl = " ".join(
+                    str(AddConstraint(constraint).compile(dialect=dialect)).split()
+                )
+                assert ddl + ";" in sql
+                expected = expected.replace(", " + ddl.split(" ADD ", 1)[1], "")
         if table.name == "artifact_records":
             assert (
                 "ALTER TABLE artifact_records ADD COLUMN retired_at TIMESTAMP WITH TIME ZONE;"

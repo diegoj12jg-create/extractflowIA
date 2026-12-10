@@ -47,9 +47,38 @@ class SecurityAuditEvent:
     correlation_id: UUID
     actor: Principal | None
     resource_id: UUID | None = None
+    credential_version: int | None = None
+    previous_credential_version: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "occurred_at", timestamp_utc(self.occurred_at))
+        current = self.credential_version
+        previous = self.previous_credential_version
+        if current is not None and (
+            type(current) is not int
+            or current < 1
+            or self.resource_id is None
+            or self.action
+            not in {
+                SecurityAction.REGISTER_CREDENTIAL,
+                SecurityAction.VALIDATE_CREDENTIAL,
+                SecurityAction.ACTIVATE_CREDENTIAL,
+                SecurityAction.REVOKE_CREDENTIAL,
+                SecurityAction.ROTATE_CREDENTIAL,
+            }
+        ):
+            raise ValueError("Credential audit events require a valid resource version")
+        if previous is not None and (
+            type(previous) is not int
+            or previous < 1
+            or current is None
+            or previous >= current
+            or self.action is not SecurityAction.ROTATE_CREDENTIAL
+            or self.outcome is not AuditOutcome.APPROVED
+        ):
+            raise ValueError(
+                "Previous credential versions require an approved rotation"
+            )
 
 
 class SecurityAuditStore(Protocol):

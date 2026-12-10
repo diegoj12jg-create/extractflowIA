@@ -794,6 +794,26 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
     async def scenario(connection: AsyncConnection) -> None:
         schema = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(schema, str)
+        historical_id = uuid4()
+        await connection.execute(
+            text("""
+                INSERT INTO security_audit_events
+                    (id, occurred_at, action, outcome, correlation_id)
+                VALUES (:id, statement_timestamp(), 'authenticate', 'approved', :correlation)
+            """),
+            {"id": historical_id, "correlation": uuid4()},
+        )
+        await connection.run_sync(_upgrade)
+        historical = (
+            await connection.execute(
+                select(
+                    security_audit_events.c.action,
+                    security_audit_events.c.credential_version,
+                    security_audit_events.c.previous_credential_version,
+                ).where(security_audit_events.c.id == historical_id)
+            )
+        ).one()
+        assert tuple(historical) == (SecurityAction.AUTHENTICATE.value, None, None)
         store = await PostgreSQLCredentialMetadataStore.open(
             connection, schema=schema, revision=_migration_head()
         )
@@ -914,6 +934,18 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
                 await store.get_active(staged.reference.id)
             await duplicate_case.rollback()
 
+        rotations = await connection.execute(
+            select(
+                security_audit_events.c.credential_version,
+                security_audit_events.c.previous_credential_version,
+            ).where(
+                security_audit_events.c.correlation_id == correlation,
+                security_audit_events.c.action
+                == SecurityAction.ROTATE_CREDENTIAL.value,
+            )
+        )
+        assert [tuple(row) for row in rotations] == [(3, 1)]
+
         actions: ScalarResult[str] = await connection.scalars(
             select(security_audit_events.c.action).where(
                 security_audit_events.c.correlation_id == correlation,
@@ -935,7 +967,7 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
             ]
         )
 
-    _run_live_case(scenario)
+    _run_live_case(scenario, revision="0012")
 
 
 def test_live_credential_administration_checks_each_permission() -> None:
@@ -1040,13 +1072,18 @@ def test_live_credential_administration_checks_each_permission() -> None:
         assert reads == ["FIXTURE_SECRET"]
 
         result = await connection.execute(
-            select(security_audit_events.c.action).where(
+            select(
+                security_audit_events.c.action,
+                security_audit_events.c.credential_version,
+            ).where(
                 security_audit_events.c.outcome == AuditOutcome.DENIED.value,
                 security_audit_events.c.correlation_id == correlation,
                 security_audit_events.c.resource_id == reference.id,
             )
         )
-        assert sorted(result.scalars()) == sorted(
+        denied = result.all()
+        assert {row.credential_version for row in denied} == {1}
+        assert sorted(row.action for row in denied) == sorted(
             [
                 SecurityAction.REGISTER_CREDENTIAL,
                 SecurityAction.ACTIVATE_CREDENTIAL,

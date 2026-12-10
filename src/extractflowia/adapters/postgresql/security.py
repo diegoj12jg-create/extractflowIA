@@ -150,4 +150,6 @@ def security_audit_insert(event: SecurityAuditEvent) -> Insert:
         actor_id=event.actor.id if event.actor is not None else None,
         actor_kind=event.actor.kind.value if event.actor is not None else None,
         resource_id=event.resource_id,
+        credential_version=event.credential_version,
+        previous_credential_version=event.previous_credential_version,
     )

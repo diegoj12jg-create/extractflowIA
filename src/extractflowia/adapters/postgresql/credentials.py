@@ -262,11 +262,12 @@ class PostgreSQLCredentialMetadataStore:
                     raise _StaleRotation
                 await session.execute(
                     _audit(
-                        previous.reference,
+                        replacement.reference,
                         SecurityAction.ROTATE_CREDENTIAL,
                         actor,
                         correlation_id,
                         at,
+                        previous_version=previous.reference.version,
                     )
                 )
                 return True
@@ -368,6 +369,8 @@ def _audit(
     actor: Principal,
     correlation_id: UUID,
     at: datetime,
+    *,
+    previous_version: int | None = None,
 ) -> Insert:
     return security_audit_insert(
         SecurityAuditEvent(
@@ -378,5 +381,7 @@ def _audit(
             correlation_id,
             actor,
             reference.id,
+            credential_version=reference.version,
+            previous_credential_version=previous_version,
         )
     )

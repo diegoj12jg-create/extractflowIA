@@ -82,6 +82,8 @@ security_audit_events = Table(
     Column("actor_id", Uuid),
     Column("actor_kind", Text),
     Column("resource_id", Uuid),
+    Column("credential_version", BigInteger),
+    Column("previous_credential_version", BigInteger),
     CheckConstraint(
         "(actor_id IS NULL) = (actor_kind IS NULL)", name="ck_security_audit_actor_pair"
     ),
@@ -90,6 +92,18 @@ security_audit_events = Table(
     ),
     CheckConstraint(
         "outcome IN ('approved', 'denied')", name="ck_security_audit_outcome"
+    ),
+    CheckConstraint(
+        "credential_version IS NULL OR (credential_version > 0 AND resource_id IS NOT NULL "
+        "AND action IN ('register_credential', 'validate_credential', 'activate_credential', "
+        "'revoke_credential', 'rotate_credential'))",
+        name="ck_security_audit_credential_version",
+    ),
+    CheckConstraint(
+        "previous_credential_version IS NULL OR (previous_credential_version > 0 "
+        "AND credential_version IS NOT NULL AND previous_credential_version < credential_version "
+        "AND action = 'rotate_credential' AND outcome = 'approved')",
+        name="ck_security_audit_previous_credential_version",
     ),
 )
 
