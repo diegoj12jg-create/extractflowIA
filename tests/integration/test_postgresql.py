@@ -32,6 +32,7 @@ from extractflowia.adapters.postgresql.login import (
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
 from extractflowia.adapters.postgresql.roles import PostgreSQLRoleGrantStore
 from extractflowia.adapters.postgresql.schema import (
+    artifact_purges,
     artifact_records,
     login_attempts,
     role_grants,
@@ -43,6 +44,7 @@ from extractflowia.application.accounts import (
     ENABLE_ACCOUNT,
     AccountAdministration,
 )
+from extractflowia.application.artifact_purge import PURGE_ARTIFACT, ArtifactPurge
 from extractflowia.application.artifact_retirement import (
     RETIRE_ARTIFACT,
     ArtifactRetirement,
@@ -846,6 +848,115 @@ async def _retirement_roundtrip(
         )
     )
     assert sorted(events.scalars()) == ["approved", "denied", "denied", "denied"]
+
+
+def test_live_postgresql_resumes_authorized_artifact_purge(tmp_path: Path) -> None:
+    _run_live_case(partial(_purge_roundtrip, directory=tmp_path))
+
+
+async def _purge_roundtrip(connection: AsyncConnection, *, directory: Path) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Purge fixture", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(project)
+    root = directory / "purge-store"
+    root.mkdir(mode=0o700)
+    store = LocalArtifactStore(root, max_bytes=64)
+    catalog = PostgreSQLArtifactCatalog(connection)
+    registration = ArtifactRegistration(
+        catalog, store, "fixture-store", max_concurrent_writes=1
+    )
+    payload = b"disposable fixture content"
+    record = await registration.register(
+        project.id, ArtifactKind.EVIDENCE, "text/plain", BytesIO(payload)
+    )
+    file = root / record.id.hex
+    assert record.reference is not None
+
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    stranger = Principal(uuid4(), PrincipalKind.USER)
+    audit = PostgreSQLSecurityStore(connection)
+    retention = PostgreSQLArtifactRetention(connection)
+    grants = PostgreSQLRoleGrantStore(connection)
+    role = Role("fixture-purge-role", frozenset({PURGE_ARTIFACT, RETIRE_ARTIFACT}))
+    assert await grants.grant(
+        RoleGrant(actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)),
+        actor=actor,
+        correlation_id=uuid4(),
+    )
+    authorization = AuthorizationService((role,), grants)
+    retire = ArtifactRetirement(authorization, retention, audit)
+    purge = ArtifactPurge(authorization, retention, store, "fixture-store", audit)
+    correlation = uuid4()
+
+    with pytest.raises(AuthorizationDenied):
+        await purge.purge(stranger, project.id, record.id, correlation_id=correlation)
+    assert not await purge.purge(
+        actor, project.id, record.id, correlation_id=correlation
+    )
+    assert file.read_bytes() == payload
+    assert await retire.retire(actor, project.id, record.id, correlation_id=correlation)
+
+    existing = SecurityAuditEvent(
+        uuid4(),
+        datetime.now(UTC),
+        SecurityAction.AUTHENTICATE,
+        AuditOutcome.APPROVED,
+        uuid4(),
+        actor,
+    )
+    await audit.append(existing)
+    with patch(
+        "extractflowia.adapters.postgresql.artifact_retention.uuid4",
+        return_value=existing.id,
+    ):
+        with pytest.raises(PersistenceUnavailable):
+            await purge.purge(actor, project.id, record.id, correlation_id=correlation)
+    assert file.read_bytes() == payload
+
+    file.write_bytes(b"x" * len(payload))
+    with pytest.raises(ArtifactIntegrityError):
+        await purge.purge(actor, project.id, record.id, correlation_id=correlation)
+    assert file.read_bytes() == b"x" * len(payload)
+    file.write_bytes(payload)
+
+    # Simulate interruption after physical removal and before database completion.
+    request = await retention.begin_purge(
+        project.id, record.id, "fixture-store", actor=actor, correlation_id=correlation
+    )
+    assert request == record.reference
+    assert store.remove_verified(request)
+    assert await purge.purge(actor, project.id, record.id, correlation_id=correlation)
+    assert not await purge.purge(
+        actor, project.id, record.id, correlation_id=correlation
+    )
+    assert not file.exists()
+    saved = await catalog.find(project.id, record.id)
+    assert (
+        saved is not None
+        and saved.retired_at is not None
+        and saved.reference == record.reference
+    )
+
+    events = await connection.execute(
+        select(security_audit_events.c.action, security_audit_events.c.outcome).where(
+            security_audit_events.c.correlation_id == correlation
+        )
+    )
+    assert sorted(tuple(row) for row in events) == [
+        ("complete_artifact_purge", "approved"),
+        ("request_artifact_purge", "approved"),
+        ("request_artifact_purge", "denied"),
+        ("retire_artifact", "approved"),
+    ]
+    assert (
+        await connection.scalar(
+            select(artifact_purges.c.completed_at).where(
+                artifact_purges.c.artifact_id == record.id
+            )
+        )
+        is not None
+    )
 
 
 def _run_live_case(case: Callable[[AsyncConnection], Awaitable[None]]) -> None:

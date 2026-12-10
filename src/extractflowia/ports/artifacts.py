@@ -141,3 +141,9 @@ class ArtifactCatalog(Protocol):
     ) -> tuple[ArtifactRecord, ...]:
         """Return a bounded prefix of unresolved registrations in stable chronological order."""
         ...
+
+
+class ArtifactPurgeStore(Protocol):
+    def remove_verified(self, reference: ArtifactReference) -> bool:
+        """Remove only matching content. Return false if the content is already absent."""
+        ...

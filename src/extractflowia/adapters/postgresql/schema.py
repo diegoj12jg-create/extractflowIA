@@ -191,3 +191,13 @@ artifact_holds = Table(
         "kind IN ('execution', 'history', 'recovery')", name="ck_artifact_holds_kind"
     ),
 )
+
+
+artifact_purges = Table(
+    "artifact_purges",
+    metadata,
+    Column("artifact_id", Uuid, ForeignKey("artifact_records.id"), primary_key=True),
+    Column("requested_at", DateTime(timezone=True), nullable=False),
+    Column("completed_at", DateTime(timezone=True)),
+    CheckConstraint("completed_at >= requested_at", name="ck_artifact_purge_order"),
+)

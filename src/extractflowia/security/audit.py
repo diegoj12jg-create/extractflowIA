@@ -21,6 +21,8 @@ class SecurityAction(StrEnum):
     INSPECT_ARTIFACT = "inspect_artifact"
     READ_ARTIFACT = "read_artifact"
     RETIRE_ARTIFACT = "retire_artifact"
+    REQUEST_ARTIFACT_PURGE = "request_artifact_purge"
+    COMPLETE_ARTIFACT_PURGE = "complete_artifact_purge"
     LIST_PENDING_ARTIFACTS = "list_pending_artifacts"
     RECONCILE_ARTIFACT = "reconcile_artifact"
 

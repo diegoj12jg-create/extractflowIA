@@ -87,6 +87,46 @@ class LocalArtifactStore:
                 return
             raise error
 
+    def remove_verified(self, reference: ArtifactReference) -> bool:
+        """Remove bytes only if the private file still matches the trusted reference."""
+        if reference.size_bytes > self._max_bytes:
+            raise ArtifactLimitExceeded("Artifact reference exceeds the byte limit")
+        try:
+            with self._open_directory() as directory:
+                try:
+                    with _open_artifact(directory, reference) as source:
+                        size, digest = _copy_with_digest(
+                            source, None, reference.size_bytes
+                        )
+                        identity = os.fstat(source.fileno())
+                except FileNotFoundError:
+                    os.fsync(directory)
+                    return False
+                if (size, digest) != (reference.size_bytes, reference.sha256):
+                    raise ArtifactIntegrityError(
+                        "Artifact content does not match its reference"
+                    )
+                current = os.stat(
+                    reference.id.hex, dir_fd=directory, follow_symlinks=False
+                )
+                if (identity.st_dev, identity.st_ino) != (
+                    current.st_dev,
+                    current.st_ino,
+                ):
+                    raise ArtifactIntegrityError(
+                        "Artifact identity changed during removal"
+                    )
+                os.unlink(reference.id.hex, dir_fd=directory)
+                os.fsync(directory)
+                return True
+        except ArtifactLimitExceeded:
+            error: Exception = ArtifactIntegrityError(
+                "Artifact content does not match its reference"
+            )
+        except OSError:
+            error = ArtifactUnavailable("Artifact could not be removed safely")
+        raise error
+
     @contextmanager
     def _open_directory(self) -> Iterator[int]:
         directory = os.open(
@@ -147,7 +187,7 @@ def _is_private(info: os.stat_result) -> bool:
 
 
 def _copy_with_digest(
-    source: BinaryIO, output: BinaryIO, max_bytes: int
+    source: BinaryIO, output: BinaryIO | None, max_bytes: int
 ) -> tuple[int, str]:
     size = 0
     digest = sha256()
@@ -155,7 +195,8 @@ def _copy_with_digest(
         size += len(chunk)
         if size > max_bytes:
             raise ArtifactLimitExceeded("Artifact data exceeds the byte limit")
-        output.write(chunk)
+        if output is not None:
+            output.write(chunk)
         digest.update(chunk)
     return size, digest.hexdigest()
 

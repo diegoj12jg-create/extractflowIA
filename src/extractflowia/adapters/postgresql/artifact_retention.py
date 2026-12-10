@@ -16,7 +16,12 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from extractflowia.domain.identity import ProjectId
-from extractflowia.ports.artifacts import ArtifactHoldKind, ArtifactId, ArtifactRetained
+from extractflowia.ports.artifacts import (
+    ArtifactHoldKind,
+    ArtifactId,
+    ArtifactReference,
+    ArtifactRetained,
+)
 from extractflowia.ports.persistence import PersistenceUnavailable
 from extractflowia.security.audit import (
     AuditOutcome,
@@ -25,7 +30,7 @@ from extractflowia.security.audit import (
 )
 from extractflowia.security.authorization import Principal
 
-from .schema import artifact_holds, artifact_records
+from .schema import artifact_holds, artifact_purges, artifact_records
 from .security import security_audit_insert
 
 
@@ -133,6 +138,124 @@ class PostgreSQLArtifactRetention:
                 )
             )
             return True
+
+    async def begin_purge(
+        self,
+        project_id: ProjectId,
+        artifact_id: ArtifactId,
+        store_name: str,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> ArtifactReference | None:
+        async with self._transaction() as database:
+            result = await database.execute(
+                select(artifact_records.c.size_bytes, artifact_records.c.sha256)
+                .where(
+                    artifact_records.c.id == artifact_id,
+                    artifact_records.c.project_id == project_id,
+                    artifact_records.c.store_name == store_name,
+                    artifact_records.c.retired_at.is_not(None),
+                    artifact_records.c.sha256.is_not(None),
+                    ~select(artifact_holds.c.artifact_id)
+                    .where(
+                        artifact_holds.c.artifact_id == artifact_id,
+                        artifact_holds.c.released_at.is_(None),
+                    )
+                    .exists(),
+                )
+                .with_for_update()
+            )
+            row = result.one_or_none()
+            if row is None:
+                return None
+            state = await database.execute(
+                select(artifact_purges.c.completed_at).where(
+                    artifact_purges.c.artifact_id == artifact_id
+                )
+            )
+            existing = state.one_or_none()
+            if existing is not None:
+                if existing.completed_at is not None:
+                    return None
+            else:
+                await database.execute(
+                    insert(artifact_purges).values(
+                        artifact_id=artifact_id, requested_at=func.statement_timestamp()
+                    )
+                )
+                await self._audit_purge(
+                    database,
+                    SecurityAction.REQUEST_ARTIFACT_PURGE,
+                    artifact_id,
+                    actor,
+                    correlation_id,
+                )
+            return ArtifactReference(artifact_id, row.size_bytes, row.sha256)
+
+    async def finish_purge(
+        self,
+        project_id: ProjectId,
+        artifact_id: ArtifactId,
+        store_name: str,
+        *,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> bool:
+        async with self._transaction() as database:
+            completed = await database.scalar(
+                update(artifact_purges)
+                .where(
+                    artifact_purges.c.artifact_id == artifact_id,
+                    artifact_purges.c.completed_at.is_(None),
+                    select(artifact_records.c.id)
+                    .where(
+                        artifact_records.c.id == artifact_id,
+                        artifact_records.c.project_id == project_id,
+                        artifact_records.c.store_name == store_name,
+                        artifact_records.c.retired_at.is_not(None),
+                    )
+                    .exists(),
+                )
+                .values(
+                    completed_at=func.greatest(
+                        func.statement_timestamp(), artifact_purges.c.requested_at
+                    )
+                )
+                .returning(artifact_purges.c.artifact_id)
+            )
+            if completed is None:
+                return False
+            await self._audit_purge(
+                database,
+                SecurityAction.COMPLETE_ARTIFACT_PURGE,
+                artifact_id,
+                actor,
+                correlation_id,
+            )
+            return True
+
+    @staticmethod
+    async def _audit_purge(
+        database: AsyncSession,
+        action: SecurityAction,
+        artifact_id: ArtifactId,
+        actor: Principal,
+        correlation_id: UUID,
+    ) -> None:
+        await database.execute(
+            security_audit_insert(
+                SecurityAuditEvent(
+                    uuid4(),
+                    datetime.now(UTC),
+                    action,
+                    AuditOutcome.APPROVED,
+                    correlation_id,
+                    actor,
+                    artifact_id,
+                )
+            )
+        )
 
     @staticmethod
     async def _lock_available(
