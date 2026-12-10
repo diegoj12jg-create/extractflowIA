@@ -89,6 +89,13 @@ from extractflowia.application.artifacts import (
     ArtifactOperations,
     ArtifactRegistration,
 )
+from extractflowia.application.credentials import (
+    ACTIVATE_CREDENTIAL,
+    REGISTER_CREDENTIAL,
+    REVOKE_CREDENTIAL,
+    VALIDATE_CREDENTIAL_METADATA,
+    CredentialAdministration,
+)
 from extractflowia.application.roles import (
     RoleAdministration,
     RoleChange,
@@ -166,7 +173,11 @@ from extractflowia.security.credentials import (
     SecretLocator,
 )
 from extractflowia.security.passwords import PasswordCredentials
-from extractflowia.security.secrets import SecretManager, SecretValue
+from extractflowia.security.secrets import (
+    VALIDATE_CREDENTIAL,
+    SecretManager,
+    SecretValue,
+)
 from extractflowia.security.sessions import (
     InvalidSession,
     SessionService,
@@ -853,6 +864,117 @@ def test_live_postgresql_credential_metadata_transitions_are_audited() -> None:
                 SecurityAction.VALIDATE_CREDENTIAL,
                 SecurityAction.ACTIVATE_CREDENTIAL,
                 SecurityAction.REGISTER_CREDENTIAL,
+                SecurityAction.REVOKE_CREDENTIAL,
+            ]
+        )
+
+    _run_live_case(scenario)
+
+
+def test_live_credential_administration_checks_each_permission() -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        store = PostgreSQLCredentialMetadataStore(connection)
+        audit = PostgreSQLSecurityStore(connection)
+        admin = Principal(uuid4(), PrincipalKind.USER)
+        validator_only = Principal(uuid4(), PrincipalKind.USER)
+        platform = AccessScope(ScopeKind.PLATFORM)
+        manager = Role(
+            "credential-admin-fixture",
+            frozenset(
+                {
+                    REGISTER_CREDENTIAL,
+                    VALIDATE_CREDENTIAL_METADATA,
+                    ACTIVATE_CREDENTIAL,
+                    REVOKE_CREDENTIAL,
+                }
+            ),
+        )
+        validator_role = Role(
+            "credential-validator-fixture", frozenset({VALIDATE_CREDENTIAL_METADATA})
+        )
+        grants = PostgreSQLRoleGrantStore(connection)
+        for user, role in ((admin, manager), (validator_only, validator_role)):
+            assert await grants.grant(
+                RoleGrant(user, role.name, platform),
+                actor=admin,
+                correlation_id=uuid4(),
+            )
+
+        reference = CredentialReference(CredentialId(uuid4()), 1)
+        staged = CredentialMetadata(
+            reference,
+            CredentialCategory.DATABASE,
+            "fixture-service",
+            SecretLocator(ENVIRONMENT_PROVIDER, "fixture-reference"),
+            status=CredentialStatus.STAGED,
+            registered_at=datetime.now(UTC),
+        )
+        reads: list[str] = []
+
+        def read(name: str) -> str | None:
+            reads.append(name)
+            return "fixture value"
+
+        async def validate(secret: SecretValue) -> bool:
+            return secret.reveal() == b"fixture value"
+
+        class SecretPolicy:
+            async def allows(
+                self, access: SecretAccess, credential: CredentialMetadata
+            ) -> bool:
+                return (
+                    access.actor_id == str(validator_only.id)
+                    and access.operation == VALIDATE_CREDENTIAL
+                    and credential.reference == reference
+                )
+
+        provider = EnvironmentSecretProvider(
+            {("fixture-reference", 1): "FIXTURE_SECRET"}, read
+        )
+        administration = CredentialAdministration(
+            AuthorizationService((manager, validator_role), grants),
+            store,
+            audit,
+            SecretManager(store, SecretPolicy(), {ENVIRONMENT_PROVIDER: provider}),
+            {(staged.category, staged.service_id): validate},
+        )
+        correlation = uuid4()
+        with pytest.raises(AuthorizationDenied):
+            await administration.stage(
+                validator_only, staged, correlation_id=correlation
+            )
+        assert await store.get(reference) is None
+        await administration.stage(admin, staged, correlation_id=correlation)
+        assert await administration.validate(
+            validator_only, reference, correlation_id=correlation
+        )
+        with pytest.raises(AuthorizationDenied):
+            await administration.activate(
+                validator_only, reference, correlation_id=correlation
+            )
+        assert await administration.activate(
+            admin, reference, correlation_id=correlation
+        )
+        with pytest.raises(AuthorizationDenied):
+            await administration.revoke(
+                validator_only, reference, correlation_id=correlation
+            )
+        active = await store.get(reference)
+        assert active is not None and active.status is CredentialStatus.ACTIVE
+        assert await administration.revoke(admin, reference, correlation_id=correlation)
+        assert reads == ["FIXTURE_SECRET"]
+
+        result = await connection.execute(
+            select(security_audit_events.c.action).where(
+                security_audit_events.c.outcome == AuditOutcome.DENIED.value,
+                security_audit_events.c.correlation_id == correlation,
+                security_audit_events.c.resource_id == reference.id,
+            )
+        )
+        assert sorted(result.scalars()) == sorted(
+            [
+                SecurityAction.REGISTER_CREDENTIAL,
+                SecurityAction.ACTIVATE_CREDENTIAL,
                 SecurityAction.REVOKE_CREDENTIAL,
             ]
         )
