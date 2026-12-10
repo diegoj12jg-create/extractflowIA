@@ -17,6 +17,10 @@ class JsonLinesTelemetryDestination:
         self._stream = stream
 
     async def write(self, event: OperationalEvent) -> None:
-        payload = json.dumps(event.as_document(), separators=(",", ":"))
-        self._stream.write(payload.encode("utf-8") + b"\n")
+        self._stream.write(encode_event_line(event))
         await self._stream.drain()
+
+
+def encode_event_line(event: OperationalEvent) -> bytes:
+    payload = json.dumps(event.as_document(), separators=(",", ":"))
+    return payload.encode("utf-8") + b"\n"
