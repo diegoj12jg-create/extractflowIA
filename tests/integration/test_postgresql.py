@@ -45,6 +45,10 @@ from extractflowia.adapters.postgresql.artifact_retention import (
 from extractflowia.adapters.postgresql.artifacts import PostgreSQLArtifactCatalog
 from extractflowia.adapters.postgresql.audit import PostgreSQLSecurityAuditReader
 from extractflowia.adapters.postgresql.bootstrap import open_postgresql_research_storage
+from extractflowia.adapters.postgresql.configuration_runtime import (
+    StartupPluginDiscovery,
+    open_postgresql_configuration_runtime,
+)
 from extractflowia.adapters.postgresql.configuration_storage import (
     open_postgresql_configuration_storage,
 )
@@ -2448,6 +2452,83 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         assert [tuple(row) for row in result].count(
             ("save_schema_snapshot", "approved")
         ) == 1
+
+    _run_live_case(scenario)
+
+
+def test_live_configuration_runtime_discovers_plugins_at_startup(
+    tmp_path: Path,
+) -> None:
+    async def scenario(connection: AsyncConnection) -> None:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        assert isinstance(schema, str)
+        actor = Principal(uuid4(), PrincipalKind.USER)
+        role = Role(
+            "startup-discovery-fixture", frozenset({REGISTER_PLUGIN, ACTIVATE_PLUGIN})
+        )
+        grants = PostgreSQLRoleGrantStore(connection)
+        assert await grants.grant(
+            RoleGrant(actor, role.name, AccessScope(ScopeKind.PLATFORM)),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        authorization = AuthorizationService((role,), grants)
+        definition = VariableDefinition(
+            VariableDefinitionRef(VariableId(uuid4()), "v1"),
+            "Fixture",
+            "Startup fixture",
+            ValueKind.DECIMAL,
+        )
+        manifest = PluginManifest(
+            PluginReference(uuid4(), "v1"),
+            "Startup fixture",
+            "Declarative startup fixture",
+            PluginCategory.DOMAIN,
+            (definition,),
+        )
+        (tmp_path / "plugin.json").write_bytes(export_plugin_manifest(manifest))
+        store = PostgreSQLPluginCatalog(connection)
+        startup = StartupPluginDiscovery((tmp_path,), actor, uuid4())
+        revision = _migration_head()
+        with pytest.raises(PostgreSQLNotReady):
+            await open_postgresql_configuration_runtime(
+                connection,
+                authorization,
+                schema=schema,
+                revision="0020",
+                framework_version="v1",
+                discovery=startup,
+            )
+        assert await store.get(manifest.reference) is None
+        with pytest.raises(AuthorizationDenied):
+            await open_postgresql_configuration_runtime(
+                connection,
+                authorization,
+                schema=schema,
+                revision=revision,
+                framework_version="v1",
+                discovery=replace(
+                    startup, actor=Principal(uuid4(), PrincipalKind.USER)
+                ),
+            )
+        assert await store.get(manifest.reference) is None
+        for expected in (
+            PluginDiscoveryOutcome.REGISTERED,
+            PluginDiscoveryOutcome.EXISTING,
+        ):
+            runtime = await open_postgresql_configuration_runtime(
+                connection,
+                authorization,
+                schema=schema,
+                revision=revision,
+                framework_version="v1",
+                discovery=startup,
+            )
+            assert len(runtime.discovery_results) == 1
+            assert runtime.discovery_results[0].outcome is expected
+            assert runtime.discovery_results[0].reference == manifest.reference
+        assert await store.get(manifest.reference) == manifest
+        assert await store.available() == ()
 
     _run_live_case(scenario)
 
