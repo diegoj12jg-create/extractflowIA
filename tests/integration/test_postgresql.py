@@ -2164,12 +2164,16 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         )
         defaults = {ConfigurationLayer.SYSTEM: ExecutionLimits(1000, 2, 100)}
         restrictions = {LimitAuthority.PROJECT: ExecutionLimits(1500, 2, 150)}
+        execution_selection = ExecutionSelection(
+            plugins=profile.plugins,
+            include_variables=frozenset({definition.reference.variable_id}),
+        )
         prepared = await preflight.prepare(
             actor,
             project.id,
             frozenset({entity.id}),
             profile_reference,
-            ExecutionSelection(),
+            execution_selection,
             defaults=defaults,
             restrictions=restrictions,
             correlation_id=correlation,
@@ -2190,7 +2194,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             project.id,
             frozenset({entity.id}),
             profile_reference,
-            ExecutionSelection(),
+            execution_selection,
         )
         denied_actor = Principal(uuid4(), PrincipalKind.USER)
         denied_correlation = uuid4()
@@ -2276,6 +2280,21 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
                 )
                 == prepared
             )
+        with pytest.raises(PersistenceConstraintViolation):
+            await preparation.capture(
+                actor,
+                snapshot_id,
+                replace(request, selection=ExecutionSelection()),
+                defaults=defaults,
+                restrictions=restrictions,
+                correlation_id=correlation,
+            )
+        legacy_id = SnapshotId(uuid4())
+        legacy_prepared = replace(prepared, selection=None)
+        assert await configurations.capture(
+            legacy_id, legacy_prepared, actor=actor, correlation_id=uuid4()
+        )
+        assert await configurations.get(project.id, legacy_id) == legacy_prepared
         assert not await snapshots.save(
             actor, project.id, schema, correlation_id=correlation
         )
@@ -2333,6 +2352,9 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             actor, project.id, snapshot_id, correlation_id=correlation
         )
         assert recovered == prepared
+        assert recovered is not None and recovered.selection is not None
+        assert recovered.selection.plugins == profile.plugins
+        assert recovered.selection.overrides == execution_selection
         assert await configurations.get(other.id, snapshot_id) is None
         with pytest.raises(AuthorizationDenied):
             await review.get(actor, other.id, snapshot_id, correlation_id=correlation)

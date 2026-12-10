@@ -20,8 +20,13 @@ from extractflowia.application.configuration_limits import (
     LimitField,
     ResolvedLimit,
 )
-from extractflowia.application.execution_preflight import PreparedExtraction
-from extractflowia.domain.identity import EntityId, ProjectId, SnapshotId
+from extractflowia.application.execution_preflight import (
+    PreparedExtraction,
+    PreparedSelection,
+)
+from extractflowia.domain.extraction_profiles import ExecutionSelection
+from extractflowia.domain.identity import EntityId, ProjectId, SnapshotId, VariableId
+from extractflowia.domain.plugins import PluginReference
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
@@ -78,6 +83,7 @@ class PostgreSQLExecutionConfigurations:
             }
             for limit in prepared.limits
         ]
+        selection = _write_selection(prepared.selection)
         columns = execution_configurations.c
         scope = (columns.project_id == project_id, columns.id == snapshot_id)
         try:
@@ -91,6 +97,7 @@ class PostgreSQLExecutionConfigurations:
                         profile_id=prepared.profile_id,
                         profile_version=prepared.profile_version,
                         limits=limits,
+                        selection=selection,
                     )
                     .on_conflict_do_nothing(
                         index_elements=[columns.project_id, columns.id]
@@ -107,6 +114,7 @@ class PostgreSQLExecutionConfigurations:
                         and current["profile_id"] == prepared.profile_id
                         and current["profile_version"] == prepared.profile_version
                         and current["limits"] == limits
+                        and current["selection"] == selection
                         and await _member_ids(session, project_id, snapshot_id)
                         == prepared.entity_ids
                     ):
@@ -182,6 +190,7 @@ class PostgreSQLExecutionConfigurations:
                         row["payload"], expected_integrity_id=row["schema_integrity_id"]
                     ),
                     _read_limits(row["limits"]),
+                    _read_selection(row["selection"]),
                 )
         except (SQLAlchemyError, ValueError, KeyError, TypeError):
             raise PersistenceUnavailable(
@@ -236,3 +245,77 @@ def _read_limits(raw: object) -> tuple[ResolvedLimit, ...]:
             )
         )
     return tuple(limits)
+
+
+def _write_selection(selection: PreparedSelection | None) -> dict[str, object] | None:
+    if selection is None:
+        return None
+    overrides = selection.overrides
+    return {
+        "version": 1,
+        "plugins": [
+            {"id": str(reference.id), "version": reference.version}
+            for reference in sorted(
+                selection.plugins,
+                key=lambda reference: (reference.id, reference.version),
+            )
+        ],
+        "overrides_plugins": overrides.plugins is not None,
+        "include_variables": sorted(
+            str(identifier) for identifier in overrides.include_variables
+        ),
+        "exclude_variables": sorted(
+            str(identifier) for identifier in overrides.exclude_variables
+        ),
+    }
+
+
+def _read_selection(raw: object) -> PreparedSelection | None:
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, dict)
+        or raw.keys()
+        != {
+            "version",
+            "plugins",
+            "overrides_plugins",
+            "include_variables",
+            "exclude_variables",
+        }
+        or type(raw["version"]) is not int
+        or raw["version"] != 1
+        or type(raw["overrides_plugins"]) is not bool
+        or not isinstance(raw["plugins"], list)
+    ):
+        raise ValueError("Invalid execution selection record")
+    references: set[PluginReference] = set()
+    for entry in raw["plugins"]:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"id", "version"}
+            or not isinstance(entry["id"], str)
+            or not isinstance(entry["version"], str)
+        ):
+            raise ValueError("Invalid execution selection plugin")
+        references.add(PluginReference(UUID(entry["id"]), entry["version"]))
+    if len(references) != len(raw["plugins"]):
+        raise ValueError("Execution selection contains duplicate plugins")
+    plugins = frozenset(references)
+    return PreparedSelection(
+        plugins,
+        ExecutionSelection(
+            plugins if raw["overrides_plugins"] else None,
+            _read_variable_ids(raw["include_variables"]),
+            _read_variable_ids(raw["exclude_variables"]),
+        ),
+    )
+
+
+def _read_variable_ids(raw: object) -> frozenset[VariableId]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError("Invalid execution selection variables")
+    identifiers = frozenset(VariableId(UUID(item)) for item in raw)
+    if len(identifiers) != len(raw):
+        raise ValueError("Execution selection contains duplicate variables")
+    return identifiers

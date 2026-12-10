@@ -11,6 +11,7 @@ from extractflowia.domain.extraction_profiles import (
     ExtractionProfileReference,
 )
 from extractflowia.domain.identity import EntityId, ProjectId
+from extractflowia.domain.plugins import PluginReference
 from extractflowia.ports.persistence import ProjectPersistence
 from extractflowia.security.audit import (
     AuditOutcome,
@@ -56,6 +57,21 @@ class ExtractionPreflightError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedSelection:
+    plugins: frozenset[PluginReference]
+    overrides: ExecutionSelection
+
+    def __post_init__(self) -> None:
+        if (
+            self.overrides.plugins is not None
+            and self.overrides.plugins != self.plugins
+        ):
+            raise ValueError(
+                "Explicit plugin overrides must match the effective selection"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedExtraction:
     project_id: ProjectId
     entity_ids: tuple[EntityId, ...]
@@ -63,6 +79,7 @@ class PreparedExtraction:
     profile_version: str
     schema: UnifiedSchema
     limits: tuple[ResolvedLimit, ...]
+    selection: PreparedSelection | None = None
 
 
 class ExecutionPreflight:
@@ -139,6 +156,10 @@ class ExecutionPreflight:
             profile.version,
             schema,
             limits,
+            PreparedSelection(
+                profile.plugins if selection.plugins is None else selection.plugins,
+                selection,
+            ),
         )
 
     async def _require(

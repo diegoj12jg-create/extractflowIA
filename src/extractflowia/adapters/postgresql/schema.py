@@ -403,6 +403,11 @@ execution_configurations = Table(
     Column("profile_id", Uuid, nullable=False),
     Column("profile_version", Text, nullable=False),
     Column("limits", JSONB, nullable=False),
+    Column("selection", JSONB(none_as_null=True)),
+    CheckConstraint(
+        "selection IS NULL OR jsonb_typeof(selection) = 'object'",
+        name="ck_execution_configuration_selection",
+    ),
     ForeignKeyConstraint(
         ["project_id", "schema_integrity_id"],
         [

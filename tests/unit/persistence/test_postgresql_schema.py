@@ -59,6 +59,22 @@ def test_migrations_match_adapter_schema_without_contacting_database() -> None:
             expected = expected.replace(
                 "CONSTRAINT uq_entities_project_id UNIQUE (project_id, id), ", ""
             )
+        if table.name == "execution_configurations":
+            assert (
+                "ALTER TABLE execution_configurations ADD COLUMN selection JSONB;"
+                in sql
+            )
+            expected = expected.replace("selection JSONB, ", "")
+            constraint = next(
+                item
+                for item in table.constraints
+                if item.name == "ck_execution_configuration_selection"
+            )
+            ddl = " ".join(
+                str(AddConstraint(constraint).compile(dialect=dialect)).split()
+            )
+            assert ddl + ";" in sql
+            expected = expected.replace(", " + ddl.split(" ADD ", 1)[1], "")
         assert expected in sql
         for index in table.indexes:
             index_ddl = str(CreateIndex(index).compile(dialect=dialect))
