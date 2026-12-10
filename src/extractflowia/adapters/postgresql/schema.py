@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
@@ -119,4 +120,40 @@ Index(
     "ix_login_attempts_expiry_digest",
     login_attempts.c.expires_at,
     login_attempts.c.key_digest,
+)
+
+role_grants = Table(
+    "role_grants",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("principal_id", Uuid, nullable=False),
+    Column("principal_kind", Text, nullable=False),
+    Column("role_name", Text, nullable=False),
+    Column("project_id", Uuid, ForeignKey("projects.id")),
+    Column("granted_at", DateTime(timezone=True), nullable=False),
+    Column("revoked_at", DateTime(timezone=True)),
+    CheckConstraint(
+        "principal_kind IN ('user', 'service')", name="ck_role_grants_principal_kind"
+    ),
+    CheckConstraint(
+        "char_length(role_name) BETWEEN 1 AND 254", name="ck_role_grants_role_length"
+    ),
+    CheckConstraint("revoked_at >= granted_at", name="ck_role_grants_revocation_order"),
+)
+Index(
+    "uq_role_grants_active_platform",
+    role_grants.c.principal_kind,
+    role_grants.c.principal_id,
+    role_grants.c.role_name,
+    unique=True,
+    postgresql_where=text("revoked_at IS NULL AND project_id IS NULL"),
+)
+Index(
+    "uq_role_grants_active_project",
+    role_grants.c.principal_kind,
+    role_grants.c.principal_id,
+    role_grants.c.role_name,
+    role_grants.c.project_id,
+    unique=True,
+    postgresql_where=text("revoked_at IS NULL AND project_id IS NOT NULL"),
 )

@@ -15,6 +15,8 @@ class SecurityAction(StrEnum):
     AUTHENTICATE = "authenticate"
     ENABLE_ACCOUNT = "enable_account"
     DISABLE_ACCOUNT = "disable_account"
+    GRANT_ROLE = "grant_role"
+    REVOKE_ROLE = "revoke_role"
 
 
 class AuditOutcome(StrEnum):

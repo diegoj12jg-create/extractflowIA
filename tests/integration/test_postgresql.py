@@ -23,8 +23,10 @@ from extractflowia.adapters.postgresql.login import (
     PostgreSQLLoginStore,
 )
 from extractflowia.adapters.postgresql.projects import PostgreSQLProjectPersistence
+from extractflowia.adapters.postgresql.roles import PostgreSQLRoleGrantStore
 from extractflowia.adapters.postgresql.schema import (
     login_attempts,
+    role_grants,
     security_audit_events,
 )
 from extractflowia.adapters.postgresql.security import PostgreSQLSecurityStore
@@ -53,6 +55,7 @@ from extractflowia.security.authorization import (
     AccessScope,
     AuthorizationDenied,
     AuthorizationService,
+    Permission,
     Principal,
     PrincipalKind,
     Role,
@@ -365,10 +368,77 @@ async def _account_maintenance(connection: AsyncConnection) -> None:
     )
 
 
+async def _role_roundtrip(connection: AsyncConnection) -> None:
+    store = PostgreSQLRoleGrantStore(connection)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    project = Project(ProjectId(uuid4()), "Fixture role project", now, now)
+    async with PostgreSQLProjectPersistence(connection).transaction() as work:
+        await work.projects.add(project)
+
+    actor = Principal(uuid4(), PrincipalKind.USER)
+    worker = Principal(uuid4(), PrincipalKind.SERVICE)
+    project_scope = AccessScope(ScopeKind.PROJECT, project.id)
+    platform_scope = AccessScope(ScopeKind.PLATFORM)
+    read = Permission("execution", "read")
+    role = Role("fixture-reader", frozenset({read}))
+    project_grant = RoleGrant(worker, role.name, project_scope)
+    platform_grant = RoleGrant(worker, role.name, platform_scope)
+    authorization = AuthorizationService((role,), store)
+    correlation = uuid4()
+
+    assert await store.grant(project_grant, actor=actor, correlation_id=correlation)
+    assert not await store.grant(project_grant, actor=actor, correlation_id=correlation)
+    await authorization.require(worker, read, project_scope)
+    with pytest.raises(AuthorizationDenied):
+        await authorization.require(worker, read, platform_scope)
+    with pytest.raises(AuthorizationDenied):
+        await authorization.require(
+            Principal(worker.id, PrincipalKind.USER), read, project_scope
+        )
+    assert await store.grant(platform_grant, actor=actor, correlation_id=correlation)
+    assert not await store.grant(
+        platform_grant, actor=actor, correlation_id=correlation
+    )
+    await authorization.require(worker, read, platform_scope)
+
+    assert await store.revoke(project_grant, actor=actor, correlation_id=correlation)
+    assert not await store.revoke(
+        project_grant, actor=actor, correlation_id=correlation
+    )
+    await authorization.require(worker, read, platform_scope)
+    with pytest.raises(AuthorizationDenied):
+        await authorization.require(worker, read, project_scope)
+    assert await store.grant(project_grant, actor=actor, correlation_id=correlation)
+    await authorization.require(worker, read, project_scope)
+
+    grants = await connection.execute(
+        select(role_grants.c.id, role_grants.c.revoked_at).where(
+            role_grants.c.project_id == project.id
+        )
+    )
+    prior, current = sorted(grants, key=lambda row: row.revoked_at is None)
+    assert prior.revoked_at is not None and current.revoked_at is None
+    audit = await connection.execute(
+        select(
+            security_audit_events.c.resource_id, security_audit_events.c.action
+        ).where(security_audit_events.c.correlation_id == correlation)
+    )
+    assert {row.action for row in audit if row.resource_id == prior.id} == {
+        "grant_role",
+        "revoke_role",
+    }
+
+
 @pytest.mark.parametrize(
     "case",
-    [_project_roundtrip, _security_roundtrip, _login_roundtrip, _account_maintenance],
-    ids=["projects", "security", "account-login", "maintenance"],
+    [
+        _project_roundtrip,
+        _security_roundtrip,
+        _login_roundtrip,
+        _account_maintenance,
+        _role_roundtrip,
+    ],
+    ids=["projects", "security", "account-login", "maintenance", "roles"],
 )
 def test_live_postgresql_transactions(
     case: Callable[[AsyncConnection], Awaitable[None]],
