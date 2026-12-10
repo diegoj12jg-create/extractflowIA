@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import insert, select
+from sqlalchemy import RowMapping, insert, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import (
 from extractflowia.domain.entities import Entity, ExternalIdentifier, Project
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.ports.persistence import (
+    EntityPage,
     EntityRegistrationOutcome,
     PersistenceConstraintViolation,
     PersistenceUnavailable,
@@ -342,19 +343,36 @@ class _Entities:
             )
         )
         row = result.mappings().one_or_none()
-        if row is None:
-            return None
-        external_ids = cast(list[dict[str, str]], row["external_ids"])
-        return Entity(
-            EntityId(cast(UUID, row["id"])),
-            ProjectId(cast(UUID, row["project_id"])),
-            row["name"],
-            row["entity_type"],
-            row["created_at"],
-            row["updated_at"],
-            tuple(row["aliases"]),
-            tuple(
-                ExternalIdentifier(item["namespace"], item["value"])
-                for item in external_ids
-            ),
+        return _entity(row) if row is not None else None
+
+    async def list_by_project(
+        self, project_id: ProjectId, *, limit: int, after: EntityId | None = None
+    ) -> EntityPage:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Entity page limit must be between 1 and 1000")
+        query = select(entities).where(entities.c.project_id == project_id)
+        if after is not None:
+            query = query.where(entities.c.id > after)
+        result = await self._session.execute(
+            query.order_by(entities.c.id).limit(limit + 1)
         )
+        rows = result.mappings().all()
+        items = tuple(_entity(row) for row in rows[:limit])
+        return EntityPage(items, items[-1].id if len(rows) > limit else None)
+
+
+def _entity(row: RowMapping) -> Entity:
+    external_ids = cast(list[dict[str, str]], row["external_ids"])
+    return Entity(
+        EntityId(cast(UUID, row["id"])),
+        ProjectId(cast(UUID, row["project_id"])),
+        row["name"],
+        row["entity_type"],
+        row["created_at"],
+        row["updated_at"],
+        tuple(row["aliases"]),
+        tuple(
+            ExternalIdentifier(item["namespace"], item["value"])
+            for item in external_ids
+        ),
+    )

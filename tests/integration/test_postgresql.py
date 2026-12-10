@@ -117,6 +117,7 @@ from extractflowia.application.credentials import (
     VALIDATE_CREDENTIAL_METADATA,
     CredentialAdministration,
 )
+from extractflowia.application.entity_directory import LIST_ENTITIES, EntityDirectory
 from extractflowia.application.entity_groups import (
     CREATE_ENTITY_GROUP,
     READ_ENTITY_GROUP,
@@ -1050,7 +1051,8 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
         admin = Principal(uuid4(), PrincipalKind.USER)
         operator = Principal(uuid4(), PrincipalKind.USER)
         permissions = Role(
-            "manual-registration-fixture", frozenset({CREATE_PROJECT, REGISTER_ENTITY})
+            "manual-registration-fixture",
+            frozenset({CREATE_PROJECT, REGISTER_ENTITY, LIST_ENTITIES}),
         )
         assert await grants.grant(
             RoleGrant(admin, permissions.name, AccessScope(ScopeKind.PLATFORM)),
@@ -1081,7 +1083,7 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
         with pytest.raises(AuthorizationDenied):
             await projects.create(operator, other, correlation_id=correlation)
         entity = Entity(
-            EntityId(uuid4()), project.id, "Manual entity", "region", now, now
+            EntityId(UUID(int=1)), project.id, "Manual entity", "region", now, now
         )
         with pytest.raises(AuthorizationDenied):
             await entities.register_manual(admin, entity, correlation_id=correlation)
@@ -1109,6 +1111,32 @@ def test_live_project_and_manual_entity_creation_require_distinct_scopes() -> No
             assert await work.projects.get(project.id) == project
             assert await work.projects.get(other.id) is None
             assert await work.entities.get(project.id, entity.id) == entity
+
+        persistence = PostgreSQLProjectPersistence(connection)
+        second = replace(entity, id=EntityId(UUID(int=3)), name="Second")
+        foreign = replace(entity, id=EntityId(UUID(int=2)), project_id=other.id)
+        async with persistence.transaction() as work:
+            await work.projects.add(other)
+            await work.entities.add(second)
+            await work.entities.add(foreign)
+        directory = EntityDirectory(authorization, persistence, audit)
+        view = uuid4()
+        first_page = await directory.list_by_project(
+            operator, project.id, correlation_id=view, limit=1
+        )
+        assert first_page.items == (entity,) and first_page.next_cursor == entity.id
+        final_page = await directory.list_by_project(
+            operator,
+            project.id,
+            correlation_id=view,
+            limit=1,
+            after=first_page.next_cursor,
+        )
+        assert final_page.items == (second,) and final_page.next_cursor is None
+        with pytest.raises(AuthorizationDenied):
+            await directory.list_by_project(
+                operator, other.id, correlation_id=view, limit=1
+            )
 
     _run_live_case(scenario)
 

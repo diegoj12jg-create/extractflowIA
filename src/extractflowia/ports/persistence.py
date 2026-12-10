@@ -64,11 +64,21 @@ class ProjectRepository(Protocol):
     async def get(self, project_id: ProjectId) -> Project | None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class EntityPage:
+    items: tuple[Entity, ...]
+    next_cursor: EntityId | None
+
+
 class EntityRepository(Protocol):
     async def add(self, entity: Entity) -> None: ...
     async def get(
         self, project_id: ProjectId, entity_id: EntityId
     ) -> Entity | None: ...
+
+    async def list_by_project(
+        self, project_id: ProjectId, *, limit: int, after: EntityId | None = None
+    ) -> EntityPage: ...
 
 
 @dataclass(frozen=True, slots=True)
