@@ -6,6 +6,14 @@ from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from extractflowia.ports.observability import (
+    Component,
+    OperationalEventPublisher,
+    OperationalEventType,
+    OperationContext,
+    OperationTelemetry,
+    Severity,
+)
 from extractflowia.security.audit import (
     AuditOutcome,
     SecurityAction,
@@ -114,12 +122,15 @@ class CredentialAdministration:
         validators: Mapping[
             tuple[CredentialCategory, str], Callable[[SecretValue], Awaitable[bool]]
         ],
+        *,
+        telemetry: OperationalEventPublisher | None = None,
     ) -> None:
         self._authorization = authorization
         self._store = store
         self._audit = audit
         self._secrets = secrets
         self._validators = dict(validators)
+        self._telemetry = telemetry
 
     async def stage(
         self, actor: Principal, credential: CredentialMetadata, *, correlation_id: UUID
@@ -166,9 +177,20 @@ class CredentialAdministration:
             actor, SecurityAction.ACTIVATE_CREDENTIAL, reference, correlation_id
         )
         expected = await self._store.get(reference)
-        return expected is not None and await self._store.activate(
+        if expected is None:
+            return False
+        activated = await self._store.activate(
             expected, datetime.now(UTC), actor=actor, correlation_id=correlation_id
         )
+        if activated and self._telemetry is not None:
+            OperationTelemetry(
+                OperationContext(correlation_id), self._telemetry
+            ).record(
+                OperationalEventType.CREDENTIAL_ACTIVATED,
+                Severity.INFO,
+                Component.SECURITY,
+            )
+        return activated
 
     async def disable(
         self, actor: Principal, reference: CredentialReference, *, correlation_id: UUID

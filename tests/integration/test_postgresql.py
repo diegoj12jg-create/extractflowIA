@@ -1117,12 +1117,14 @@ def test_live_credential_administration_checks_each_permission() -> None:
         provider = EnvironmentSecretProvider(
             {("fixture-reference", 1): "FIXTURE_SECRET"}, read
         )
+        telemetry = TelemetryBuffer(1)
         administration = CredentialAdministration(
             AuthorizationService((manager, validator_role), grants),
             store,
             audit,
             SecretManager(store, SecretPolicy(), {ENVIRONMENT_PROVIDER: provider}),
             {(staged.category, staged.service_id): validate},
+            telemetry=telemetry,
         )
         correlation = uuid4()
         with pytest.raises(AuthorizationDenied):
@@ -1138,9 +1140,54 @@ def test_live_credential_administration_checks_each_permission() -> None:
             await administration.activate(
                 validator_only, reference, correlation_id=correlation
             )
+        prior_event = await connection.scalar(
+            select(security_audit_events.c.id).where(
+                security_audit_events.c.correlation_id == correlation,
+                security_audit_events.c.action
+                == SecurityAction.REGISTER_CREDENTIAL.value,
+                security_audit_events.c.outcome == AuditOutcome.APPROVED.value,
+            )
+        )
+        assert prior_event is not None
+        with patch(
+            "extractflowia.adapters.postgresql.credentials.uuid4",
+            return_value=prior_event,
+        ):
+            with pytest.raises(PersistenceUnavailable):
+                await administration.activate(
+                    admin, reference, correlation_id=correlation
+                )
+        remaining = await store.get(reference)
+        assert remaining is not None and remaining.status is CredentialStatus.STAGED
+        assert telemetry.status.pending == 0
+
         assert await administration.activate(
             admin, reference, correlation_id=correlation
         )
+
+        offered: list[OperationalEvent] = []
+
+        class UnavailableDestination:
+            async def write(self, event: OperationalEvent) -> None:
+                offered.append(event)
+                raise OSError("fixture telemetry destination unavailable")
+
+        assert await telemetry.drain(UnavailableDestination(), max_events=1) == 0
+        assert len(offered) == 1
+        assert offered[0].type is OperationalEventType.CREDENTIAL_ACTIVATED
+        assert offered[0].context.correlation_id == correlation
+        assert telemetry.status.failed_delivery == 1
+        assert telemetry.status.degraded
+        activation_audit = await connection.scalar(
+            select(security_audit_events.c.credential_version).where(
+                security_audit_events.c.correlation_id == correlation,
+                security_audit_events.c.action
+                == SecurityAction.ACTIVATE_CREDENTIAL.value,
+                security_audit_events.c.outcome == AuditOutcome.APPROVED.value,
+            )
+        )
+        assert activation_audit == reference.version
+
         with pytest.raises(AuthorizationDenied):
             await administration.revoke(
                 validator_only, reference, correlation_id=correlation

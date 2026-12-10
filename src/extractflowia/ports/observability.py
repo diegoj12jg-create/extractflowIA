@@ -45,16 +45,19 @@ class StorageProbeObserver(Protocol):
 
 
 class Component(StrEnum):
+    SECURITY = "security"
     STORAGE = "storage"
 
 
 class OperationalEventType(StrEnum):
+    CREDENTIAL_ACTIVATED = "credential_activated"
     STORAGE_READY = "storage_ready"
     STORAGE_INCOMPATIBLE = "storage_incompatible"
     STORAGE_UNAVAILABLE = "storage_unavailable"
 
 
 _MESSAGES = {
+    OperationalEventType.CREDENTIAL_ACTIVATED: "Credential activation completed.",
     OperationalEventType.STORAGE_READY: "Storage is ready for the requested workload.",
     OperationalEventType.STORAGE_INCOMPATIBLE: "Storage does not satisfy the workload requirements.",
     OperationalEventType.STORAGE_UNAVAILABLE: "Storage availability could not be established.",
