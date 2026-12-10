@@ -6,7 +6,12 @@ from enum import StrEnum
 from typing import Protocol
 
 from extractflowia.domain.entities import Entity, Project
-from extractflowia.domain.identity import EntityId, ProjectId, VariableResultId
+from extractflowia.domain.identity import (
+    EntityId,
+    ProjectId,
+    VariableDefinitionRef,
+    VariableResultId,
+)
 from extractflowia.domain.results import VariableResult
 
 
@@ -75,8 +80,26 @@ class ProjectPersistence(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class VariableResultPage:
+    items: tuple[VariableResult, ...]
+    next_cursor: VariableResultId | None
+
+
 class VariableResultRepository(Protocol):
     async def add(self, project_id: ProjectId, result: VariableResult) -> None: ...
     async def get(
         self, project_id: ProjectId, result_id: VariableResultId
     ) -> VariableResult | None: ...
+
+    async def list_for_definition(
+        self,
+        project_id: ProjectId,
+        entity_id: EntityId,
+        definition: VariableDefinitionRef,
+        *,
+        limit: int,
+        after: VariableResultId | None = None,
+    ) -> VariableResultPage:
+        """Page within one scope in ascending result ID order."""
+        ...

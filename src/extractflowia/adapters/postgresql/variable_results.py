@@ -36,6 +36,7 @@ from extractflowia.domain.values import (
 from extractflowia.ports.persistence import (
     PersistenceConstraintViolation,
     PersistenceUnavailable,
+    VariableResultPage,
 )
 
 from .readiness import (
@@ -144,6 +145,39 @@ class PostgreSQLVariableResultRepository:
         except (SQLAlchemyError, ValueError, TypeError):
             pass
         raise PersistenceUnavailable("Variable result could not be read")
+
+    async def list_for_definition(
+        self,
+        project_id: ProjectId,
+        entity_id: EntityId,
+        definition: VariableDefinitionRef,
+        *,
+        limit: int,
+        after: VariableResultId | None = None,
+    ) -> VariableResultPage:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Variable result page limit must be between 1 and 1000")
+        columns = variable_results.c
+        query = select(variable_results).where(
+            columns.project_id == project_id,
+            columns.entity_id == entity_id,
+            columns.variable_id == definition.variable_id,
+            columns.variable_version == definition.version,
+        )
+        if after is not None:
+            query = query.where(columns.id > after)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    query.order_by(columns.id).limit(limit + 1)
+                )
+                rows = result.mappings().all()
+                items = tuple(_from_row(row) for row in rows[:limit])
+                cursor = items[-1].id if len(rows) > limit else None
+                return VariableResultPage(items, cursor)
+        except (SQLAlchemyError, ValueError, TypeError):
+            pass
+        raise PersistenceUnavailable("Variable results could not be read")
 
 
 def _from_row(row: RowMapping) -> VariableResult:

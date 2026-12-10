@@ -1300,10 +1300,12 @@ def test_live_postgresql_preserves_versioned_variable_results() -> None:
         project = Project(ProjectId(uuid4()), "Variable result fixture", now, now)
         other = Project(ProjectId(uuid4()), "Other result fixture", now, now)
         entity = Entity(EntityId(uuid4()), project.id, "Fixture", "region", now, now)
+        sibling = replace(entity, id=EntityId(uuid4()), name="Other entity")
         async with PostgreSQLProjectPersistence(connection).transaction() as work:
             await work.projects.add(project)
             await work.projects.add(other)
             await work.entities.add(entity)
+            await work.entities.add(sibling)
 
         schema = await connection.scalar(text("SELECT current_schema()"))
         assert isinstance(schema, str)
@@ -1311,7 +1313,7 @@ def test_live_postgresql_preserves_versioned_variable_results() -> None:
             connection, schema=schema, revision=_migration_head()
         )
         result = VariableResult(
-            id=VariableResultId(uuid4()),
+            id=VariableResultId(UUID(int=10)),
             entity_id=entity.id,
             definition=VariableDefinitionRef(VariableId(uuid4()), "v1"),
             execution_id=ExecutionId(uuid4()),
@@ -1363,6 +1365,36 @@ def test_live_postgresql_preserves_versioned_variable_results() -> None:
         assert stored.value is not None
         assert str(stored.value.payload) == "1234567890.012345678900"
         assert await store.get(project.id, revised_definition.id) == revised_definition
+
+        subsequent = replace(result, id=VariableResultId(UUID(int=30)))
+        sibling_result = replace(
+            result, id=VariableResultId(UUID(int=20)), entity_id=sibling.id
+        )
+        await store.add(project.id, subsequent)
+        await store.add(project.id, sibling_result)
+        first = await store.list_for_definition(
+            project.id, entity.id, result.definition, limit=1
+        )
+        assert first.items == (result,)
+        assert first.next_cursor == result.id
+        last = await store.list_for_definition(
+            project.id, entity.id, result.definition, limit=1, after=first.next_cursor
+        )
+        assert last.items == (subsequent,)
+        assert last.next_cursor is None
+        isolated = await store.list_for_definition(
+            other.id, entity.id, result.definition, limit=1
+        )
+        assert isolated.items == () and isolated.next_cursor is None
+        version_page = await store.list_for_definition(
+            project.id, entity.id, revised_definition.definition, limit=1
+        )
+        assert version_page.items == (revised_definition,)
+        assert version_page.next_cursor is None
+        with pytest.raises(ValueError, match="page limit"):
+            await store.list_for_definition(
+                project.id, entity.id, result.definition, limit=0
+            )
 
     _run_live_case(scenario)
 

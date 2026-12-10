@@ -269,4 +269,5 @@ Index(
     variable_results.c.entity_id,
     variable_results.c.variable_id,
     variable_results.c.variable_version,
+    variable_results.c.id,
 )
