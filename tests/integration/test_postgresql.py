@@ -214,6 +214,7 @@ from extractflowia.domain.entities import (
 from extractflowia.domain.extraction_profiles import (
     ExecutionSelection,
     ExtractionProfile,
+    ExtractionProfileReference,
 )
 from extractflowia.domain.identity import (
     EntityGroupId,
@@ -1894,7 +1895,15 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         plugin_store = PostgreSQLPluginCatalog(connection)
         plugin_role = Role(
             "preflight-catalog-fixture",
-            frozenset({REGISTER_PLUGIN, ACTIVATE_PLUGIN, DEACTIVATE_PLUGIN}),
+            frozenset(
+                {
+                    REGISTER_PLUGIN,
+                    ACTIVATE_PLUGIN,
+                    DEACTIVATE_PLUGIN,
+                    SAVE_EXTRACTION_PROFILE,
+                    READ_EXTRACTION_PROFILE,
+                }
+            ),
         )
         assert await grants.grant(
             RoleGrant(actor, plugin_role.name, AccessScope(ScopeKind.PLATFORM)),
@@ -1915,6 +1924,18 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         profile = ExtractionProfile(
             uuid4(), "v1", "Fixture", "Fixture profile", frozenset({plugin.reference})
         )
+        profiles = ExtractionProfiles(
+            AuthorizationService((plugin_role,), grants),
+            PostgreSQLExtractionProfiles(connection),
+            audit,
+        )
+        assert await profiles.save(actor, profile, correlation_id=uuid4())
+        assert await profiles.save(
+            actor,
+            replace(profile, version="v2", plugins=frozenset({dependency.reference})),
+            correlation_id=uuid4(),
+        )
+        profile_reference = ExtractionProfileReference(profile.id, profile.version)
         schema = compile_schema(
             profile, ExecutionSelection(), (plugin, dependency), framework_version="v1"
         )
@@ -1924,6 +1945,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             persistence,
             audit,
             plugin_store,
+            profiles,
             framework_version="v1",
         )
         defaults = {ConfigurationLayer.SYSTEM: ExecutionLimits(1000, 2, 100)}
@@ -1932,7 +1954,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             actor,
             project.id,
             frozenset({entity.id}),
-            profile,
+            profile_reference,
             ExecutionSelection(),
             defaults=defaults,
             restrictions=restrictions,
@@ -1953,7 +1975,7 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
         request = PreparationRequest(
             project.id,
             frozenset({entity.id}),
-            profile,
+            profile_reference,
             ExecutionSelection(),
         )
         denied_actor = Principal(uuid4(), PrincipalKind.USER)
@@ -1974,6 +1996,47 @@ def test_live_schema_snapshot_is_immutable_and_project_scoped() -> None:
             )
         )
         assert denied_event == SecurityAction.CAPTURE_EXTRACTION_CONFIGURATION.value
+        assert await store.get(project.id, schema.integrity_id) is None
+        project_actor = Principal(uuid4(), PrincipalKind.USER)
+        assert await grants.grant(
+            RoleGrant(
+                project_actor, role.name, AccessScope(ScopeKind.PROJECT, project.id)
+            ),
+            actor=actor,
+            correlation_id=uuid4(),
+        )
+        profile_denial = uuid4()
+        with pytest.raises(AuthorizationDenied):
+            await preparation.capture(
+                project_actor,
+                snapshot_id,
+                request,
+                defaults=defaults,
+                restrictions=restrictions,
+                correlation_id=profile_denial,
+            )
+        assert (
+            await connection.scalar(
+                select(security_audit_events.c.action).where(
+                    security_audit_events.c.correlation_id == profile_denial,
+                    security_audit_events.c.outcome == AuditOutcome.DENIED.value,
+                )
+            )
+            == SecurityAction.READ_EXTRACTION_PROFILE.value
+        )
+        with pytest.raises(ExtractionPreflightError) as missing_profile:
+            await preparation.capture(
+                actor,
+                snapshot_id,
+                replace(
+                    request, profile=replace(profile_reference, version="unregistered")
+                ),
+                defaults=defaults,
+                restrictions=restrictions,
+                correlation_id=correlation,
+            )
+        assert missing_profile.value.issue is PreflightIssue.PROFILE_UNAVAILABLE
+        assert await configurations.get(project.id, snapshot_id) is None
         assert await store.get(project.id, schema.integrity_id) is None
         with pytest.raises(ExtractionPreflightError) as refused_selection:
             await preparation.capture(

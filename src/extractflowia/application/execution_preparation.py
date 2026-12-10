@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from extractflowia.domain.extraction_profiles import (
     ExecutionSelection,
-    ExtractionProfile,
+    ExtractionProfileReference,
 )
 from extractflowia.domain.identity import EntityId, ProjectId, SnapshotId
 from extractflowia.security.audit import (
@@ -48,7 +48,7 @@ class ExecutionConfigurationWriter(Protocol):
 class PreparationRequest:
     project_id: ProjectId
     entity_ids: frozenset[EntityId]
-    profile: ExtractionProfile
+    profile: ExtractionProfileReference
     selection: ExecutionSelection
 
 

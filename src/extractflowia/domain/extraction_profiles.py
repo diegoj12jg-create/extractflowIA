@@ -8,6 +8,18 @@ from .plugins import PluginReference
 
 
 @dataclass(frozen=True, slots=True)
+class ExtractionProfileReference:
+    id: UUID
+    version: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, UUID) or not self.version.strip():
+            raise ValueError(
+                "An extraction profile reference requires an ID and version"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class ExtractionProfile:
     id: UUID
     version: str

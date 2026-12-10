@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from extractflowia.domain.extraction_profiles import (
     ExecutionSelection,
-    ExtractionProfile,
+    ExtractionProfileReference,
 )
 from extractflowia.domain.identity import EntityId, ProjectId
 from extractflowia.domain.plugins import PluginManifest
@@ -36,6 +36,7 @@ from .configuration_limits import (
     ResolvedLimit,
     resolve_execution_limits,
 )
+from .extraction_profiles import ExtractionProfiles
 from .schema_compiler import UnifiedSchema, compile_schema
 
 PREPARE_EXTRACTION = Permission("extraction", "prepare")
@@ -44,6 +45,7 @@ PREPARE_EXTRACTION = Permission("extraction", "prepare")
 class PreflightIssue(StrEnum):
     ENTITY_SELECTION_INVALID = "entity_selection_invalid"
     ENTITY_UNAVAILABLE = "entity_unavailable"
+    PROFILE_UNAVAILABLE = "profile_unavailable"
     LIMIT_UNSET = "limit_unset"
 
 
@@ -74,6 +76,7 @@ class ExecutionPreflight:
         persistence: ProjectPersistence,
         audit: SecurityAuditStore,
         plugins: AvailablePluginCatalog,
+        profiles: ExtractionProfiles,
         *,
         framework_version: str,
     ) -> None:
@@ -83,6 +86,7 @@ class ExecutionPreflight:
         self._persistence = persistence
         self._audit = audit
         self._plugins = plugins
+        self._profiles = profiles
         self._framework_version = framework_version
 
     async def prepare(
@@ -90,7 +94,7 @@ class ExecutionPreflight:
         actor: Principal,
         project_id: ProjectId,
         entity_ids: frozenset[EntityId],
-        profile: ExtractionProfile,
+        profile_reference: ExtractionProfileReference,
         selection: ExecutionSelection,
         *,
         defaults: Mapping[ConfigurationLayer, ExecutionLimits],
@@ -106,6 +110,14 @@ class ExecutionPreflight:
         limits = resolve_execution_limits(defaults, restrictions)
         if any(limit.value is None for limit in limits):
             raise ExtractionPreflightError(PreflightIssue.LIMIT_UNSET)
+        profile = await self._profiles.get(
+            actor,
+            profile_reference.id,
+            profile_reference.version,
+            correlation_id=correlation_id,
+        )
+        if profile is None:
+            raise ExtractionPreflightError(PreflightIssue.PROFILE_UNAVAILABLE)
         schema = compile_schema(
             profile,
             selection,
